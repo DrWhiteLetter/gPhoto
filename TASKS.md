@@ -51,6 +51,10 @@ gPhoto behält komprimierte Vorschaudaten auch dann im Arbeitsspeicher, wenn das
 
 Langes Drücken startet die Auswahl. Der Android-Teiledialog erhält die Originale über temporäre Lese-URIs. Die Instrumentierung vergleicht die bereitgestellten Bytes und prüft, dass ein fehlgeschlagener Stapel aufgeräumt wird. Im Demo-Ablauf blieben beide ausgewählten Objekte nach Abbruch im Raster. Nach Bestätigung verschwanden beide. Bei einem Fehler im iCloud-Stapel bleiben die verbleibenden Objekte ausgewählt. Ein Android-Test vergrößert ein Demofoto mit zwei simulierten Berührungen und führt es auf die Ausgangsgröße zurück.
 
+## Automatisches Nachladen beim Einstieg in 0.1.9
+
+Wenn die geladenen Fotos vollständig in den sichtbaren Bereich passen, lädt gPhoto beim Öffnen der Mediathek eine weitere Seite. Das Nachladen pausiert, sobald das Raster über den sichtbaren Bereich hinausreicht oder eine Seite keine neuen Objekte liefert. Auf dem Testemulator lud die Demo bei voller Höhe alle 19 Objekte direkt. Im verkleinerten Fenster blieb sie bei 18 Objekten, weil der Ausschnitt bereits gefüllt war.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

@@ -66,6 +66,7 @@ import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
 import java.text.NumberFormat
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.filterNotNull
 
 class MainActivity : ComponentActivity() {
     private val photos by viewModels<PhotoViewModel>()
@@ -394,6 +395,22 @@ private fun SelectionActions(state: PhotoState, model: PhotoViewModel, onTrash: 
 @Composable
 private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, compact: Boolean) {
     val photos = state.page.photos
+    val latestState by rememberUpdatedState(state)
+    LaunchedEffect(gridState, model) {
+        snapshotFlow {
+            val current = latestState
+            val count = current.page.photos.size
+            val layout = gridState.layoutInfo
+            current.page.nextCursor?.takeIf {
+                count > 0 && current.autoFillAllowed && current.busy == null && current.feedback == null &&
+                    current.marked.isEmpty() && gridState.firstVisibleItemIndex == 0 &&
+                    layout.totalItemsCount == count + 1 &&
+                    layout.visibleItemsInfo.any { item ->
+                        item.index == count - 1 && item.offset.y + item.size.height <= layout.viewportEndOffset
+                    }
+            }
+        }.filterNotNull().collect(model::fillVisibleGallery)
+    }
     LazyVerticalGrid(
         state = gridState,
         columns = GridCells.Adaptive(if (compact) 72.dp else 116.dp),

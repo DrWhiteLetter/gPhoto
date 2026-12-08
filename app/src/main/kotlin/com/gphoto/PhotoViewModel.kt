@@ -62,6 +62,7 @@ internal data class PhotoState(
     val challenge: TwoFactorChallenge? = null,
     val codeSent: Boolean = false,
     val page: LibraryPage = LibraryPage(),
+    val autoFillAllowed: Boolean = true,
     val selected: Photo? = null,
     val marked: Set<String> = emptySet(),
     val shareIntent: Intent? = null,
@@ -168,10 +169,24 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
 
     fun nextPage() = work(Action.Library) { loadPage() }
 
+    fun fillVisibleGallery(cursor: Long) {
+        val current = state.value
+        if (current.page.nextCursor == cursor && current.autoFillAllowed &&
+            current.selected == null && current.marked.isEmpty() && current.feedback == null
+        ) {
+            nextPage()
+        }
+    }
+
     private suspend fun loadPage() {
-        val cursor = state.value.page.nextCursor ?: return
+        val previous = state.value.page
+        val cursor = previous.nextCursor ?: return
         val page = library.page(cursor)
-        mutable.value = state.value.copy(page = state.value.page.append(page))
+        val next = previous.append(page.copy(nextCursor = page.nextCursor?.takeIf { it > cursor }))
+        mutable.value = state.value.copy(
+            page = next,
+            autoFillAllowed = next.photos.size > previous.photos.size,
+        )
     }
 
     fun refresh() = work(Action.Library) {

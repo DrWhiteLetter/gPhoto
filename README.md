@@ -16,7 +16,7 @@ Der erste Build erzeugt einen lokalen Debug-Schlüssel in `.local/`. Die App-ID 
 
 Wähle **Demo öffnen**, tippe im Raster auf ein Foto und dann auf das **Download-Symbol**, um das Original zu speichern. Wähle im Android-Dateidialog einen Ordner, etwa einen Unterordner in **Dokumente**.
 
-Die Mediathek zeigt ein kompaktes Raster und die Anzahl der geladenen Objekte. Im Menü der Mediathek kannst du auf größere Miniaturen wechseln. Übersicht, Bildansicht und Fotoinfo folgen dem hellen oder dunklen Systemdesign.
+Die Mediathek zeigt ein kompaktes Raster und die Anzahl der geladenen Objekte. Beim Öffnen lädt gPhoto weitere Seiten, solange am Ende des sichtbaren Rasters noch Platz ist. Im Menü der Mediathek kannst du auf größere Miniaturen wechseln. Übersicht, Bildansicht und Fotoinfo folgen dem hellen oder dunklen Systemdesign.
 
 Über das Papierkorb-Symbol verschiebst du das ausgewählte Objekt nach Bestätigung nach „Zuletzt gelöscht“. In der Demo wird das Objekt für die laufende Demo-Sitzung aus dem Raster entfernt. Bei Bedarf kannst du sie direkt in iCloud-Fotos wiederherstellen. [Apple zum Wiederherstellen von Fotos](https://support.apple.com/de-de/guide/icloud/-mm08b49040b5/icloud)
 
