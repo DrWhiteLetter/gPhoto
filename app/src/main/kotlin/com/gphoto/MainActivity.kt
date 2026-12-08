@@ -41,6 +41,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gphoto.core.ApplePhase
 import com.gphoto.core.FailureReason
@@ -62,14 +63,14 @@ class MainActivity : ComponentActivity() {
                 primary = Color(0xFF205D50), onPrimary = Color.White, surface = Color(0xFFF9F7EE),
                 surfaceContainer = Color(0xFFE9EDE2), secondaryContainer = Color(0xFFDAE9DC),
             )
-            MaterialTheme(colorScheme = colors) { PhotoApp(photos) }
+            MaterialTheme(colorScheme = colors) { PhotoApp(photos, window) }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PhotoApp(model: PhotoViewModel) {
+private fun PhotoApp(model: PhotoViewModel, window: android.view.Window) {
     val state by model.state.collectAsStateWithLifecycle()
     val gridState = key(state.screen) { rememberLazyGridState() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::saveTo)
@@ -80,11 +81,35 @@ private fun PhotoApp(model: PhotoViewModel) {
         else -> null
     }
     BackHandler(enabled = back != null) { back?.invoke() }
+    val selected = state.selected
+    if (selected != null) {
+        DisposableEffect(window) {
+            val bars = WindowCompat.getInsetsController(window, window.decorView)
+            val lightStatus = bars.isAppearanceLightStatusBars
+            val lightNavigation = bars.isAppearanceLightNavigationBars
+            bars.isAppearanceLightStatusBars = false
+            bars.isAppearanceLightNavigationBars = false
+            onDispose {
+                bars.isAppearanceLightStatusBars = lightStatus
+                bars.isAppearanceLightNavigationBars = lightNavigation
+            }
+        }
+        PhotoViewer(
+            state = state, selected = selected, library = model.library, previews = model.previews,
+            onSelect = model::select,
+            onClose = { model.select(null) },
+            onExport = { photo ->
+                model.beginExport(photo)
+                picker.launch(null)
+            },
+            onCancelExport = model::cancelExport,
+        )
+        return
+    }
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(when {
-                    state.selected != null -> R.string.detail
                     state.screen == Screen.Demo -> R.string.demo_library
                     state.screen == Screen.Cloud -> R.string.library
                     state.screen == Screen.Verification -> R.string.two_factor
@@ -96,7 +121,7 @@ private fun PhotoApp(model: PhotoViewModel) {
                     }
                 },
                 actions = {
-                    if (state.screen == Screen.Cloud && state.selected == null) {
+                    if (state.screen == Screen.Cloud) {
                         TextButton(onClick = model::signOut, enabled = state.busy == null) {
                             Text(stringResource(R.string.sign_out))
                         }
@@ -109,17 +134,7 @@ private fun PhotoApp(model: PhotoViewModel) {
             state.busy?.let { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             when (state.screen) {
                 Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
-                Screen.Demo, Screen.Cloud -> {
-                    val photo = state.selected
-                    if (photo == null) {
-                        Gallery(state, model, gridState)
-                    } else {
-                        Details(state, model.library, model.previews, photo, onExport = {
-                            model.beginExport(photo)
-                            picker.launch(null)
-                        }, onCancel = model::cancelExport)
-                    }
-                }
+                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState)
             }
         }
     }
@@ -270,44 +285,12 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGri
     }
 }
 
-@Composable
-private fun Details(
-    state: PhotoState, library: PhotoLibrary, previews: PreviewCache, photo: Photo, onExport: () -> Unit, onCancel: () -> Unit,
-) {
-    val filename = photo.filename ?: stringResource(R.string.unnamed_photo)
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-        Column(
-            Modifier.widthIn(max = 700.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Box(
-                Modifier.fillMaxWidth().aspectRatio(1.13f).clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainer),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (photo.isVideo) Text(stringResource(R.string.video_detail))
-                else Preview(previews, library, photo, PreviewSize.Detail)
-            }
-            Text(filename, style = MaterialTheme.typography.headlineSmall)
-            if (!photo.isVideo) {
-                Button(onClick = onExport, enabled = state.busy == null && state.pendingExport == null) {
-                    Text(stringResource(R.string.export))
-                }
-            }
-            if (state.busy == Action.Export) {
-                Text(stringResource(R.string.exporting))
-                TextButton(onClick = onCancel) { Text(stringResource(R.string.cancel_export)) }
-            }
-            if (state.exported) Text(stringResource(R.string.export_done), color = MaterialTheme.colorScheme.primary)
-            state.feedback?.let { FeedbackCard(it) }
-        }
-    }
-}
-
 private data class PreviewResult(val image: Bitmap? = null, val failure: Feedback? = null, val loaded: Boolean = false)
 
 @Composable
-private fun Preview(previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize) {
+internal fun Preview(
+    previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize, description: Boolean = true,
+) {
     var result by remember(previews, library, photo, size) {
         val cached = previews.cached(library, photo, size)
         mutableStateOf(PreviewResult(cached, loaded = cached != null))
@@ -325,7 +308,9 @@ private fun Preview(previews: PreviewCache, library: PhotoLibrary, photo: Photo,
     val bitmap = result.image
     when {
         bitmap != null -> Image(
-            bitmap.asImageBitmap(), photo.filename ?: stringResource(R.string.unnamed_photo), Modifier.fillMaxSize(),
+            bitmap.asImageBitmap(),
+            if (description) photo.filename ?: stringResource(R.string.unnamed_photo) else null,
+            Modifier.fillMaxSize(),
             contentScale = if (size == PreviewSize.Thumbnail) ContentScale.Crop else ContentScale.Fit,
         )
         !result.loaded && size == PreviewSize.Detail -> CircularProgressIndicator(Modifier.size(28.dp))
@@ -335,7 +320,7 @@ private fun Preview(previews: PreviewCache, library: PhotoLibrary, photo: Photo,
 }
 
 @Composable
-private fun FeedbackCard(feedback: Feedback) {
+internal fun FeedbackCard(feedback: Feedback) {
     val context = LocalContext.current
     val operation = stringResource(feedback.action.title)
     val phase = feedback.phase?.let { stringResource(when (it) {

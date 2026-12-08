@@ -16,6 +16,8 @@ Der erste Build erzeugt einen lokalen Debug-Schlüssel in `.local/`. Die App-ID 
 
 Wähle **Demo öffnen**, tippe im Raster auf ein Foto und dann auf **Original speichern**. Wähle im Android-Dateidialog einen Ordner, etwa einen Unterordner in **Dokumente**.
 
+In der Bildansicht wechselst du per horizontalem Wisch oder Filmstreifen zum nächsten Foto. Wische auf dem Bild nach oben oder tippe auf **Fotoinfo**, um die verfügbaren Metadaten zu sehen.
+
 Miniaturen und Detailbilder werden in einem bis zu 32 MiB großen Arbeitsspeicher-Cache wiederverwendet. Eine Abmeldung oder eine Aktualisierung der Mediathek leert den Cache.
 
 ## Android-Tests

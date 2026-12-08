@@ -1,0 +1,276 @@
+package com.gphoto
+
+import android.text.format.Formatter
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.gphoto.core.Photo
+import com.gphoto.core.PhotoLibrary
+import com.gphoto.core.PreviewSize
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
+import kotlinx.coroutines.launch
+
+private val viewerColors = darkColorScheme(
+    primary = Color(0xFFA8DECE),
+    onPrimary = Color(0xFF10382E),
+    secondaryContainer = Color(0xFF254238),
+    onSecondaryContainer = Color(0xFFCCEFE2),
+    background = Color(0xFF101A18),
+    surface = Color(0xFF192923),
+    surfaceContainerLow = Color(0xFF1F312B),
+    onSurface = Color(0xFFE7F0EA),
+    onSurfaceVariant = Color(0xFFAFCDC3),
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PhotoViewer(
+    state: PhotoState,
+    selected: Photo,
+    library: PhotoLibrary,
+    previews: PreviewCache,
+    onSelect: (Photo) -> Unit,
+    onClose: () -> Unit,
+    onExport: (Photo) -> Unit,
+    onCancelExport: () -> Unit,
+) {
+    val photos = state.page.photos
+    val initialPage = photos.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
+    val pager = rememberPagerState(initialPage = initialPage) { photos.size }
+    val photo = photos.getOrNull(pager.currentPage) ?: selected
+    val scope = rememberCoroutineScope()
+    var infoOpen by rememberSaveable { mutableStateOf(false) }
+    val navigationEnabled = state.busy == null && state.pendingExport == null
+
+    LaunchedEffect(pager.settledPage) {
+        photos.getOrNull(pager.settledPage)?.takeUnless { it.id == selected.id }?.let(onSelect)
+    }
+
+    MaterialTheme(colorScheme = viewerColors) {
+        Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onClose, enabled = navigationEnabled) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+                    }
+                    Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                        Text(
+                            captureDate(photo, FormatStyle.MEDIUM) ?: photoTitle(photo),
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            stringResource(R.string.viewer_position, pager.currentPage + 1, photos.size),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+
+                HorizontalPager(
+                    state = pager, key = { photos[it].id }, userScrollEnabled = navigationEnabled,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) { index ->
+                    val shown = photos[index]
+                    Box(
+                        Modifier.fillMaxSize().swipeUpForInfo(navigationEnabled) { infoOpen = true }
+                            .padding(horizontal = 12.dp).clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0C1513)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (shown.isVideo) Text(stringResource(R.string.video_detail))
+                        else Preview(previews, library, shown, PreviewSize.Detail)
+                    }
+                }
+
+                Filmstrip(photos, photo, library, previews, navigationEnabled) { index ->
+                    scope.launch { pager.animateScrollToPage(index) }
+                }
+                if (state.busy == Action.Export) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    TextButton(onClick = onCancelExport, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                        Text(stringResource(R.string.cancel_export))
+                    }
+                }
+                if (state.exported) {
+                    Text(
+                        stringResource(R.string.export_done), color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                }
+                state.feedback?.let {
+                    Box(Modifier.padding(horizontal = 16.dp)) { FeedbackCard(it) }
+                }
+                Row(
+                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalButton(
+                        onClick = { infoOpen = true }, modifier = Modifier.weight(1f),
+                        enabled = navigationEnabled && !pager.isScrollInProgress,
+                    ) {
+                        Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(19.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.viewer_info))
+                    }
+                    if (!photo.isVideo) {
+                        Button(
+                            onClick = { onExport(photo) }, modifier = Modifier.weight(1.35f),
+                            enabled = navigationEnabled && !pager.isScrollInProgress,
+                        ) { Text(stringResource(R.string.export)) }
+                    }
+                }
+            }
+        }
+
+        if (infoOpen) PhotoInfoSheet(photo) { infoOpen = false }
+    }
+}
+
+@Composable
+private fun Modifier.swipeUpForInfo(enabled: Boolean, onSwipeUp: () -> Unit): Modifier {
+    val latestAction by rememberUpdatedState(onSwipeUp)
+    return pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        var travel = 0f
+        detectVerticalDragGestures(
+            onDragStart = { travel = 0f },
+            onDragEnd = { if (travel < -44.dp.toPx()) latestAction() },
+        ) { _, delta -> travel += delta }
+    }
+}
+
+@Composable
+private fun Filmstrip(
+    photos: List<Photo>,
+    current: Photo,
+    library: PhotoLibrary,
+    previews: PreviewCache,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    val currentIndex = photos.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
+    val strip = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 3).coerceAtLeast(0))
+    LaunchedEffect(currentIndex) {
+        if (strip.layoutInfo.visibleItemsInfo.none { it.index == currentIndex }) {
+            strip.animateScrollToItem((currentIndex - 2).coerceAtLeast(0))
+        }
+    }
+    LazyRow(
+        state = strip, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        itemsIndexed(photos, key = { _, photo -> photo.id }) { index, photo ->
+            val highlighted = photo.id == current.id
+            val shape = RoundedCornerShape(7.dp)
+            val label = stringResource(R.string.viewer_select, photoTitle(photo), index + 1)
+            Box(
+                Modifier.size(48.dp, 44.dp).clip(shape).background(MaterialTheme.colorScheme.surface)
+                    .border(2.dp, if (highlighted) MaterialTheme.colorScheme.primary else Color.Transparent, shape)
+                    .clickable(enabled = enabled, role = Role.Button) { onSelect(index) }
+                    .semantics { contentDescription = label; selected = highlighted }
+                    .padding(3.dp).clip(RoundedCornerShape(4.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (photo.isVideo) Text(stringResource(R.string.video), style = MaterialTheme.typography.labelSmall)
+                else Preview(previews, library, photo, PreviewSize.Thumbnail, description = false)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PhotoInfoSheet(photo: Photo, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val metadata = photo.metadata
+    val date = captureDate(photo, FormatStyle.LONG)
+    val format = photo.mimeType.takeUnless { it == "application/octet-stream" }
+        ?.substringAfter('/')?.uppercase(Locale.ROOT)
+    val width = metadata.width
+    val height = metadata.height
+    val dimensions = if (width != null && height != null) {
+        stringResource(R.string.viewer_dimensions_value, width, height)
+    } else null
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = Color.Black.copy(alpha = 0.32f),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(stringResource(R.string.viewer_info), style = MaterialTheme.typography.headlineSmall)
+            Text(photoTitle(photo), style = MaterialTheme.typography.titleMedium)
+            if (date != null) Text(date, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    InfoRow(stringResource(R.string.viewer_kind), stringResource(if (photo.isVideo) R.string.video else R.string.viewer_photo))
+                    format?.let { InfoRow(stringResource(R.string.viewer_format), it) }
+                    dimensions?.let { InfoRow(stringResource(R.string.viewer_dimensions), it) }
+                    metadata.bytes?.let { InfoRow(stringResource(R.string.viewer_size), Formatter.formatFileSize(context, it)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        Text(value, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun photoTitle(photo: Photo) = photo.filename ?: stringResource(R.string.unnamed_photo)
+
+@Composable
+private fun captureDate(photo: Photo, style: FormatStyle): String? {
+    val locale = LocalConfiguration.current.locales[0]
+    return photo.metadata.capturedAt?.let {
+        DateTimeFormatter.ofLocalizedDateTime(style, FormatStyle.SHORT).withLocale(locale)
+            .format(it.atZone(ZoneId.systemDefault()))
+    }
+}

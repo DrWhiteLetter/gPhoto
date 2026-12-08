@@ -9,9 +9,12 @@ import android.graphics.Shader
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoPage
+import com.gphoto.core.PhotoMetadata
 import com.gphoto.core.PreviewSize
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -19,7 +22,10 @@ import kotlinx.coroutines.withContext
 /** Seeded landscape illustrations. All renditions are generated locally from the same seed. */
 internal class DemoLibrary : PhotoLibrary {
     private val photos = (1..18).map { number ->
-        Photo("demo-$number", "gPhoto-%02d.jpg".format(java.util.Locale.ROOT, number), "image/jpeg")
+        Photo(
+            "demo-$number", "gPhoto-%02d.jpg".format(java.util.Locale.ROOT, number), "image/jpeg",
+            metadata = PhotoMetadata(Instant.parse("2026-01-18T12:00:00Z").minus(number.toLong(), ChronoUnit.DAYS), 1800, 1440),
+        )
     }
 
     override suspend fun page(cursor: Long): PhotoPage {

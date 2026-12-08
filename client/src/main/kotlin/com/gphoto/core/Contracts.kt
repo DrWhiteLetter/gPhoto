@@ -2,6 +2,7 @@ package com.gphoto.core
 
 import java.io.IOException
 import java.io.OutputStream
+import java.time.Instant
 
 interface SessionStore {
     fun load(): String?
@@ -32,15 +33,25 @@ interface PhotoAccess {
 }
 
 enum class PreviewSize { Thumbnail, Detail }
+
+data class PhotoMetadata(
+    val capturedAt: Instant? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val bytes: Long? = null,
+)
+
 class Photo internal constructor(
     val id: String,
     val filename: String?,
     val mimeType: String,
     val isVideo: Boolean,
+    val metadata: PhotoMetadata,
     internal val sources: MediaSources?,
 ) {
-    constructor(id: String, filename: String?, mimeType: String, isVideo: Boolean = false) :
-        this(id, filename, mimeType, isVideo, null)
+    constructor(
+        id: String, filename: String?, mimeType: String, isVideo: Boolean = false, metadata: PhotoMetadata = PhotoMetadata(),
+    ) : this(id, filename, mimeType, isVideo, metadata, null)
 }
 data class PhotoPage(val photos: List<Photo>, val nextCursor: Long?)
 

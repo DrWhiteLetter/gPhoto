@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
 import java.io.IOException
 import java.io.OutputStream
+import java.time.Instant
 import java.util.Base64
 
 class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess {
@@ -19,7 +20,7 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
             ),
             "resultsLimit" to 2 * PAGE_SIZE,
             "desiredKeys" to listOf("masterRef", "filenameEnc", "itemType", "resOriginalRes",
-                "resOriginalFileType", "resJPEGThumbRes", "resJPEGMedRes", "resJPEGLargeRes", "resVidSmallRes"),
+                "resOriginalFileType", "resOriginalWidth", "resOriginalHeight", "assetDate", "resJPEGThumbRes", "resJPEGMedRes", "resJPEGLargeRes", "resVidSmallRes"),
             "zoneID" to mapOf("zoneName" to "PrimarySync", "zoneType" to "REGULAR_CUSTOM_ZONE"),
         ))
         val body = result.json
@@ -65,7 +66,7 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         val sources = photo.sources ?: invalidResponse()
         val original = sources.original ?: invalidResponse()
         client.readMedia(sources.session, original) { body ->
-            val expected = sources.bytes ?: body.contentLength().takeIf { it >= 0 }
+            val expected = photo.metadata.bytes ?: body.contentLength().takeIf { it >= 0 }
             val headerSize = body.contentLength()
             if (expected != null && headerSize >= 0 && expected != headerSize) invalidResponse()
             val input = body.byteStream()
@@ -116,8 +117,14 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
             "mp4", "m4v" -> "video/mp4"
             else -> "application/octet-stream"
         }
-        return Photo(id, filename, mime, video, MediaSources(session, thumb, detail, original?.string("downloadURL"),
-            original?.string("size")?.toLongOrNull()?.takeIf { it >= 0 }))
+        val metadata = PhotoMetadata(
+            capturedAt = (asset.value("assetDate") as? JsonPrimitive)?.asString?.toLongOrNull()
+                ?.takeUnless { it == 0L }?.let(Instant::ofEpochMilli),
+            width = (master.value("resOriginalWidth") as? JsonPrimitive)?.asString?.toIntOrNull()?.takeIf { it > 0 },
+            height = (master.value("resOriginalHeight") as? JsonPrimitive)?.asString?.toIntOrNull()?.takeIf { it > 0 },
+            bytes = original?.string("size")?.toLongOrNull()?.takeIf { it >= 0 },
+        )
+        return Photo(id, filename, mime, video, metadata, MediaSources(session, thumb, detail, original?.string("downloadURL")))
     }
 
     private fun resource(key: String, asset: JsonObject, master: JsonObject): String? =
@@ -143,5 +150,4 @@ internal class MediaSources(
     val thumbnail: String?,
     val detail: String?,
     val original: String?,
-    val bytes: Long?,
 )

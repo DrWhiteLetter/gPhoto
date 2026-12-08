@@ -111,6 +111,10 @@ class AppleProtocolTest {
 
             val photo = merged.photos.first()
             assertEquals("sample.jpg", photo.filename)
+            assertEquals(java.time.Instant.ofEpochMilli(1_700_000_000_000), photo.metadata.capturedAt)
+            assertEquals(4032, photo.metadata.width)
+            assertEquals(3024, photo.metadata.height)
+            assertEquals(8L, photo.metadata.bytes)
             server.enqueue(MockResponse().setBody("thumb"))
             assertContentEquals("thumb".encodeToByteArray(), library.preview(photo, PreviewSize.Thumbnail))
             server.enqueue(MockResponse().setBody("detail"))
@@ -326,9 +330,10 @@ class AppleProtocolTest {
         val entries = ids.joinToString(",") { id ->
             val type = if (id == video) "public.mpeg-4" else "public.jpeg"
             """
-            {"recordType":"CPLAsset","recordName":"$id","fields":{"masterRef":{"value":{"recordName":"m-$id"}}}},
+            {"recordType":"CPLAsset","recordName":"$id","fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":1700000000000}}},
             {"recordType":"CPLMaster","recordName":"m-$id","fields":{
                 "filenameEnc":{"value":"c2FtcGxlLmpwZw=="},"resOriginalFileType":{"value":"$type"},
+                "resOriginalWidth":{"value":4032},"resOriginalHeight":{"value":3024},
                 "resJPEGThumbRes":{"value":{"downloadURL":"${url("/$id/thumb")}"}},
                 "resJPEGMedRes":{"value":{"downloadURL":"${url("/$id/detail")}"}},
                 "resOriginalRes":{"value":{"downloadURL":"${url("/$id/original")}","size":$bytes}}

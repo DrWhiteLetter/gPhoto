@@ -31,6 +31,10 @@ Der Nutzer meldete nach dem Update, dass der Zugriff funktioniert. Details zu Ko
 
 Drei weitere Android-Tests prüfen die Wiederverwendung je Vorschaugröße, die Verdrängung bei erreichtem Speicherlimit und das Verwerfen einer laufenden Anfrage beim Leeren des Caches. Im Emulator blieb das Raster nach dem Öffnen und Schließen der Detailansicht an derselben Scrollposition. Anschließend ließ sich zum ersten Bild zurückscrollen.
 
+## Bildansicht in 0.1.4
+
+Die Bildansicht zeigt die Vorschau mit Filmstreifen und öffnet die Fotoinfo per Aufwärtswisch oder Schaltfläche. Der HTTP-Mock bestätigt Aufnahmedatum, Originalauflösung und Dateigröße. Im Android-Emulator wurden der Aufwärtswisch, der Bildwechsel per Seitwärtswisch und Filmstreifen und der Export des gewählten Testbildes geprüft.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

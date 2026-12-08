@@ -57,4 +57,13 @@
     <string name="diagnosis_operation">Operation: %1$s</string>
     <string name="diagnosis_phase">Phase: %1$s</string>
     <string name="diagnosis_http">HTTP status: %1$d</string>
+    <string name="viewer_info">Photo info</string>
+    <string name="viewer_position">%1$d / %2$d</string>
+    <string name="viewer_select">Open %1$s, photo %2$d</string>
+    <string name="viewer_kind">Media type</string>
+    <string name="viewer_photo">Photo</string>
+    <string name="viewer_format">File format</string>
+    <string name="viewer_dimensions">Resolution</string>
+    <string name="viewer_dimensions_value">%1$d × %2$d px</string>
+    <string name="viewer_size">File size</string>
 </resources>
