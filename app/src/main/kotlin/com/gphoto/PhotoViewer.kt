@@ -96,6 +96,7 @@ internal fun PhotoViewer(
     val initialPage = photos.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
     val pager = rememberPagerState(initialPage = initialPage) { photos.size }
     val photo = photos.getOrNull(pager.currentPage) ?: selected
+    val zoom = remember(photo.id) { PhotoZoom() }
     val scope = rememberCoroutineScope()
     var infoOpen by rememberSaveable { mutableStateOf(false) }
     var trashCandidate by remember { mutableStateOf<Photo?>(null) }
@@ -130,12 +131,13 @@ internal fun PhotoViewer(
                 }
 
                 HorizontalPager(
-                    state = pager, key = { photos[it].id }, userScrollEnabled = navigationEnabled,
+                    state = pager, key = { photos[it].id }, userScrollEnabled = navigationEnabled && !zoom.isZoomed,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) { index ->
                     val shown = photos[index]
+                    val current = shown.id == photo.id
                     Box(
-                        Modifier.fillMaxSize().swipeUpForInfo(navigationEnabled) { infoOpen = true }
+                        Modifier.fillMaxSize().swipeUpForInfo(navigationEnabled && current && !zoom.isZoomed) { infoOpen = true }
                             .padding(horizontal = 12.dp).clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerLowest),
                         contentAlignment = Alignment.Center,
@@ -144,7 +146,7 @@ internal fun PhotoViewer(
                             VideoViewer(library, previews, shown, index == pager.settledPage &&
                                 !pager.isScrollInProgress && !infoOpen && navigationEnabled)
                         } else {
-                            Preview(previews, library, shown, PreviewSize.Detail)
+                            Preview(previews, library, shown, PreviewSize.Detail, zoom = zoom.takeIf { current })
                         }
                     }
                 }

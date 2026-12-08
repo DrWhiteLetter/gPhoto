@@ -1,6 +1,7 @@
 package com.gphoto
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.annotation.StringRes
@@ -35,10 +36,13 @@ internal enum class Screen { Welcome, Login, Verification, Demo, Cloud }
 internal enum class Action(@StringRes val title: Int) {
     Restore(R.string.restore), SignIn(R.string.sign_in), SendCode(R.string.send_code),
     Verify(R.string.verify), Library(R.string.library), Approval(R.string.approve), Preview(R.string.preview), PlayVideo(R.string.video_play),
-    Export(R.string.export), SignOut(R.string.sign_out), Trash(R.string.trash_action),
+    Export(R.string.export), SignOut(R.string.sign_out), Trash(R.string.trash_action), Share(R.string.share_action),
 }
 
-internal data class Feedback(val action: Action, val reason: FailureReason? = null, val status: Int? = null, val phase: ApplePhase? = null) {
+internal data class Feedback(
+    val action: Action, val reason: FailureReason? = null, val status: Int? = null, val phase: ApplePhase? = null,
+    @StringRes val localMessage: Int? = null,
+) {
     constructor(action: Action, failure: Exception) : this(
         action,
         when (failure) {
@@ -48,6 +52,7 @@ internal data class Feedback(val action: Action, val reason: FailureReason? = nu
         },
         (failure as? AppleFailure)?.httpStatus,
         (failure as? AppleFailure)?.phase,
+        if (failure is ShareLimitExceeded) R.string.error_share_limit else null,
     )
 }
 
@@ -58,6 +63,8 @@ internal data class PhotoState(
     val codeSent: Boolean = false,
     val page: LibraryPage = LibraryPage(),
     val selected: Photo? = null,
+    val marked: Set<String> = emptySet(),
+    val shareIntent: Intent? = null,
     val pendingExport: Photo? = null,
     val feedback: Feedback? = null,
     val exported: Boolean = false,
@@ -68,6 +75,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     private val account = AppleClient(KeystoreSessionStore(application, "apple-photos"))
     private val cloud = ApplePhotoLibrary(account)
     private var demo = DemoLibrary { application.resources.openRawResource(R.raw.demo_video) }
+    private val shareStore = PhotoShareStore(application)
     private val exporter = PhotoExporter(File(application.cacheDir, "photo-export"))
     private val mutable = MutableStateFlow(PhotoState())
     val state = mutable.asStateFlow()
@@ -78,6 +86,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
 
     private val stageCleanup = viewModelScope.async(Dispatchers.IO) {
         exporter.discardAbandonedStages()
+        shareStore.prune()
         application.cacheDir.listFiles { file -> file.name.startsWith("gphoto-playback-") }
             ?.forEach { it.delete() }
     }
@@ -167,7 +176,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
 
     fun refresh() = work(Action.Library) {
         previews.clear()
-        mutable.value = state.value.copy(page = LibraryPage(), selected = null)
+        mutable.value = state.value.copy(page = LibraryPage(), selected = null, marked = emptySet())
         loadPage()
     }
 
@@ -188,12 +197,66 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    fun toggleMarked(photo: Photo) {
+        val current = state.value
+        if (current.busy != null || current.selected != null || current.page.photos.none { it.id == photo.id }) return
+        val marked = if (photo.id in current.marked) current.marked - photo.id else current.marked + photo.id
+        mutable.value = current.copy(marked = marked, feedback = null)
+    }
+
+    fun clearMarked() {
+        if (state.value.busy == null) mutable.value = state.value.copy(marked = emptySet())
+    }
+
+    fun shareMarked() {
+        val photos = markedPhotos()
+        if (photos.isEmpty()) return
+        work(Action.Share) {
+            stageCleanup.await()
+            val fallback = getApplication<Application>().getString(R.string.fallback_filename)
+            val intent = shareStore.prepare(library, photos) { photo -> safeName(photo.filename ?: fallback) }
+            mutable.value = state.value.copy(shareIntent = intent)
+        }
+    }
+
+    fun consumeShareIntent() {
+        mutable.value = state.value.copy(shareIntent = null)
+    }
+
+    fun shareLaunchFailed() {
+        mutable.value = state.value.copy(feedback = Feedback(Action.Share))
+    }
+
+    fun cancelShare() {
+        if (state.value.busy == Action.Share) operation?.cancel()
+    }
+
     fun moveToTrash(photo: Photo) {
-        if (state.value.selected?.id != photo.id || state.value.pendingExport != null || !trash.canMoveToTrash(photo)) return
+        if (state.value.selected?.id != photo.id || state.value.pendingExport != null) return
+        movePhotosToTrash(listOf(photo))
+    }
+
+    fun moveMarkedToTrash() = movePhotosToTrash(markedPhotos())
+
+    private fun markedPhotos(): List<Photo> = state.value.run { page.photos.filter { it.id in marked } }
+
+    private fun movePhotosToTrash(photos: List<Photo>) {
+        if (photos.isEmpty() || photos.any { !trash.canMoveToTrash(it) }) return
         work(Action.Trash) {
-            trash.moveToTrash(photo)
-            previews.remove(library, photo)
-            mutable.value = state.value.copy(page = state.value.page.remove(photo.id), selected = null, trashed = true)
+            val source = library
+            val target = trash
+            for (photo in photos) {
+                target.moveToTrash(photo)
+                previews.remove(source, photo)
+                mutable.value = state.value.run {
+                    copy(
+                        page = page.remove(photo.id),
+                        selected = null,
+                        marked = marked - photo.id,
+                    )
+                }
+            }
+            mutable.value = state.value.copy(trashed = true)
         }
     }
 

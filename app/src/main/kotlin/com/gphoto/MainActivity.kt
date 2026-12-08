@@ -1,7 +1,9 @@
 package com.gphoto
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
 import android.view.Window
@@ -12,9 +14,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -25,11 +28,16 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -44,6 +52,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -92,9 +102,37 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
             model.dismissTrashNotice()
         }
     }
+    val context = LocalContext.current
+    LaunchedEffect(state.shareIntent) {
+        val intent = state.shareIntent ?: return@LaunchedEffect
+        model.consumeShareIntent()
+        try {
+            context.startActivity(Intent.createChooser(intent, null))
+        } catch (_: ActivityNotFoundException) {
+            model.shareLaunchFailed()
+        }
+    }
+    var confirmBatchTrash by rememberSaveable { mutableStateOf(false) }
+    if (confirmBatchTrash && state.marked.isNotEmpty()) {
+        val count = state.marked.size
+        val message = if (state.screen == Screen.Demo) R.plurals.trash_batch_demo else R.plurals.trash_batch_cloud
+        AlertDialog(
+            onDismissRequest = { confirmBatchTrash = false },
+            title = { Text(stringResource(R.string.trash_action)) },
+            text = { Text(pluralStringResource(message, count, count)) },
+            dismissButton = { TextButton(onClick = { confirmBatchTrash = false }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmBatchTrash = false
+                    model.moveMarkedToTrash()
+                }) { Text(stringResource(R.string.trash_confirm)) }
+            },
+        )
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::saveTo)
     val back: (() -> Unit)? = when {
         state.selected != null -> if (state.busy == Action.Export) model::cancelExport else ({ model.select(null) })
+        state.marked.isNotEmpty() -> if (state.busy == Action.Share) model::cancelShare else model::clearMarked
         state.screen == Screen.Demo -> model::leaveDemo
         state.screen in listOf(Screen.Login, Screen.Verification) -> model::signOut
         else -> null
@@ -129,8 +167,20 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            if (state.marked.isNotEmpty()) SelectionActions(state, model, onTrash = { confirmBatchTrash = true })
+        },
         topBar = {
-            if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
+            if (state.marked.isNotEmpty()) {
+                TopAppBar(
+                    title = { Text(pluralStringResource(R.plurals.selection_count, state.marked.size, state.marked.size)) },
+                    navigationIcon = {
+                        IconButton(onClick = model::clearMarked, enabled = state.busy == null) {
+                            Icon(Icons.Filled.Close, stringResource(R.string.selection_clear))
+                        }
+                    },
+                )
+            } else if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
                 LibraryHeader(state, model, compactGrid, onGridDensityChange = { compactGrid = !compactGrid })
             } else {
                 TopAppBar(
@@ -148,6 +198,9 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             state.busy?.let { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            if (state.marked.isNotEmpty()) {
+                state.feedback?.let { Box(Modifier.padding(12.dp)) { FeedbackCard(it) } }
+            }
             when (state.screen) {
                 Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
                 Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState, compactGrid)
@@ -312,6 +365,33 @@ private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, compact: Boo
 }
 
 @Composable
+private fun SelectionActions(state: PhotoState, model: PhotoViewModel, onTrash: () -> Unit) {
+    val canTrash = state.page.photos.filter { it.id in state.marked }.all(model.trash::canMoveToTrash)
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+        Row(
+            Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            if (state.busy == Action.Share) {
+                TextButton(onClick = model::cancelShare) { Text(stringResource(R.string.cancel)) }
+            } else {
+                TextButton(onClick = model::shareMarked, enabled = state.busy == null) {
+                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.share_action))
+                }
+                TextButton(onClick = onTrash, enabled = canTrash && state.busy == null) {
+                    Icon(Icons.Outlined.Delete, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.trash_short))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, compact: Boolean) {
     val photos = state.page.photos
     LazyVerticalGrid(
@@ -320,7 +400,7 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGri
         contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        state.feedback?.let { feedback ->
+        state.feedback?.takeIf { state.marked.isEmpty() }?.let { feedback ->
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     FeedbackCard(feedback)
@@ -334,13 +414,32 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGri
         }
         items(photos, key = Photo::id) { photo ->
             val shape = RoundedCornerShape(if (compact) 3.dp else 7.dp)
+            val selectionActive = state.marked.isNotEmpty()
+            val marked = photo.id in state.marked
             Box(
                 Modifier.fillMaxWidth().aspectRatio(1f).clip(shape).background(MaterialTheme.colorScheme.surfaceContainer)
-                    .clickable(enabled = state.busy == null, onClickLabel = stringResource(R.string.detail)) { model.select(photo) },
+                    .combinedClickable(
+                        enabled = state.busy == null,
+                        onClickLabel = stringResource(if (selectionActive) R.string.selection_toggle else R.string.detail),
+                        onLongClickLabel = stringResource(R.string.selection_toggle),
+                        onLongClick = { model.toggleMarked(photo) },
+                        onClick = { if (selectionActive) model.toggleMarked(photo) else model.select(photo) },
+                    )
+                    .then(if (selectionActive) Modifier.semantics { selected = marked } else Modifier),
                 contentAlignment = Alignment.Center,
             ) {
                 Preview(model.previews, model.library, photo, PreviewSize.Thumbnail)
                 if (photo.isVideo) VideoBadge(Modifier.align(Alignment.BottomEnd))
+                if (marked) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.TopStart).padding(5.dp).size(24.dp),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ) {
+                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.padding(4.dp))
+                    }
+                }
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -379,6 +478,7 @@ private data class PreviewResult(val image: Bitmap? = null, val failure: Feedbac
 @Composable
 internal fun Preview(
     previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize, description: Boolean = true,
+    zoom: PhotoZoom? = null,
 ) {
     var result by remember(previews, library, photo, size) {
         val cached = previews.cached(library, photo, size)
@@ -395,10 +495,11 @@ internal fun Preview(
         }
     }
     val bitmap = result.image
+    val label = if (description) photo.filename ?: stringResource(R.string.unnamed_photo) else null
     when {
+        bitmap != null && zoom != null -> ZoomablePhoto(bitmap, label, zoom)
         bitmap != null -> Image(
-            bitmap.asImageBitmap(),
-            if (description) photo.filename ?: stringResource(R.string.unnamed_photo) else null,
+            bitmap.asImageBitmap(), label,
             Modifier.fillMaxSize(),
             contentScale = if (size == PreviewSize.Thumbnail) ContentScale.Crop else ContentScale.Fit,
         )
@@ -423,7 +524,7 @@ internal fun FeedbackCard(feedback: Feedback) {
         ApplePhase.Media -> R.string.phase_media
         ApplePhase.Trash -> R.string.trash_action
     }) } ?: operation
-    val message = stringResource(when (feedback.reason) {
+    val message = stringResource(feedback.localMessage ?: when (feedback.reason) {
         FailureReason.SignInRejected -> R.string.error_sign_in
         FailureReason.AccountConfirmation -> R.string.error_account
         FailureReason.InvalidCode -> R.string.error_code
@@ -438,6 +539,7 @@ internal fun FeedbackCard(feedback: Feedback) {
         FailureReason.TrashUnconfirmed -> R.string.error_trash_unconfirmed
         null -> when (feedback.action) {
             Action.Export -> R.string.error_export
+            Action.Share -> R.string.error_share
             Action.PlayVideo -> R.string.video_unavailable
             else -> R.string.error_generic
         }

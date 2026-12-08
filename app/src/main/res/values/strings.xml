@@ -87,4 +87,22 @@
     <string name="video_decode_failed">Android could not play this video.</string>
     <string name="video_too_large">This video exceeds the 160 MiB playback limit.</string>
     <string name="video_pause">Pause video</string>
+    <string name="share_action">Share</string>
+    <string name="trash_short">Trash</string>
+    <string name="selection_clear">Clear selection</string>
+    <string name="selection_toggle">Toggle selection</string>
+    <string name="error_share">The selected items could not be prepared for sharing.</string>
+    <string name="error_share_limit">This selection exceeds the limit of 100 items or 256 MiB, or cached shares are using the available space. Try a smaller selection.</string>
+    <plurals name="selection_count">
+        <item quantity="one">%1$d selected</item>
+        <item quantity="other">%1$d selected</item>
+    </plurals>
+    <plurals name="trash_batch_demo">
+        <item quantity="one">Remove %1$d item from this demo session?</item>
+        <item quantity="other">Remove %1$d items from this demo session?</item>
+    </plurals>
+    <plurals name="trash_batch_cloud">
+        <item quantity="one">Move %1$d item to Recently Deleted? It will disappear from iCloud Photos on your other devices too.</item>
+        <item quantity="other">Move %1$d items to Recently Deleted? They will disappear from iCloud Photos on your other devices too.</item>
+    </plurals>
 </resources>

@@ -47,6 +47,10 @@ Fotoinfo, Originalexport und Papierkorb sind per Symbol erreichbar. Im Demo-Abla
 
 gPhoto behält komprimierte Vorschaudaten auch dann im Arbeitsspeicher, wenn das dekodierte Bitmap verdrängt wurde. Ein HTTP-Mock bestätigt, dass ein abgelaufener Medienlink über die exakten IDs von Asset und Master erneuert und anschließend wiederverwendet wird. Die Videovorschau verwendet ein Standbild, sofern verfügbar, und kann ein Bild aus einer kleinen Videorendition erzeugen. Android-Instrumentierung prüft den Cache und die Bildextraktion am synthetischen H.264-Clip. Videorenditionen, Größenlimit und Link-Erneuerung sind mit HTTP-Mocks geprüft. Im Emulator wurden das Video-Standbild, Wiedergabe, Pause und das Aufräumen der temporären Datei beim Schließen bestätigt.
 
+## Mehrfachauswahl und Zoom in 0.1.8
+
+Langes Drücken startet die Auswahl. Der Android-Teiledialog erhält die Originale über temporäre Lese-URIs. Die Instrumentierung vergleicht die bereitgestellten Bytes und prüft, dass ein fehlgeschlagener Stapel aufgeräumt wird. Im Demo-Ablauf blieben beide ausgewählten Objekte nach Abbruch im Raster. Nach Bestätigung verschwanden beide. Bei einem Fehler im iCloud-Stapel bleiben die verbleibenden Objekte ausgewählt. Ein Android-Test vergrößert ein Demofoto mit zwei simulierten Berührungen und führt es auf die Ausgangsgröße zurück.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

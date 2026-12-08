@@ -87,4 +87,22 @@
     <string name="video_decode_failed">Android konnte dieses Video nicht wiedergeben.</string>
     <string name="video_too_large">Dieses Video überschreitet das Wiedergabelimit von 160 MiB.</string>
     <string name="video_pause">Video pausieren</string>
+    <string name="share_action">Teilen</string>
+    <string name="trash_short">Papierkorb</string>
+    <string name="selection_clear">Auswahl aufheben</string>
+    <string name="selection_toggle">Auswahl ändern</string>
+    <string name="error_share">Die ausgewählten Objekte konnten nicht zum Teilen vorbereitet werden.</string>
+    <string name="error_share_limit">Die Auswahl überschreitet das Limit von 100 Objekten oder 256 MiB oder frühere Freigaben belegen den verfügbaren Platz. Wähle weniger Objekte aus.</string>
+    <plurals name="selection_count">
+        <item quantity="one">%1$d ausgewählt</item>
+        <item quantity="other">%1$d ausgewählt</item>
+    </plurals>
+    <plurals name="trash_batch_demo">
+        <item quantity="one">%1$d Objekt aus dieser Demo-Sitzung entfernen?</item>
+        <item quantity="other">%1$d Objekte aus dieser Demo-Sitzung entfernen?</item>
+    </plurals>
+    <plurals name="trash_batch_cloud">
+        <item quantity="one">%1$d Objekt nach „Zuletzt gelöscht“ verschieben? Es verschwindet auch auf deinen anderen Geräten aus iCloud-Fotos.</item>
+        <item quantity="other">%1$d Objekte nach „Zuletzt gelöscht“ verschieben? Sie verschwinden auch auf deinen anderen Geräten aus iCloud-Fotos.</item>
+    </plurals>
 </resources>
