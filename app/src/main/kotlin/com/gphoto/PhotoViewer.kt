@@ -46,16 +46,30 @@ import java.time.format.FormatStyle
 import java.util.Locale
 import kotlinx.coroutines.launch
 
-private val viewerColors = darkColorScheme(
+private val darkViewerColors = darkColorScheme(
     primary = Color(0xFFA8DECE),
     onPrimary = Color(0xFF10382E),
     secondaryContainer = Color(0xFF254238),
     onSecondaryContainer = Color(0xFFCCEFE2),
     background = Color(0xFF101A18),
     surface = Color(0xFF192923),
+    surfaceContainerLowest = Color(0xFF0C1513),
     surfaceContainerLow = Color(0xFF1F312B),
     onSurface = Color(0xFFE7F0EA),
     onSurfaceVariant = Color(0xFFAFCDC3),
+)
+
+private val lightViewerColors = lightColorScheme(
+    primary = Color(0xFF205D50),
+    onPrimary = Color.White,
+    secondaryContainer = Color(0xFFD8EADF),
+    onSecondaryContainer = Color(0xFF163C33),
+    background = Color(0xFFF4F5EE),
+    surface = Color(0xFFFAFAF3),
+    surfaceContainerLowest = Color(0xFFE6EBE1),
+    surfaceContainerLow = Color(0xFFE9EFE6),
+    onSurface = Color(0xFF1E2D27),
+    onSurfaceVariant = Color(0xFF496259),
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,6 +79,7 @@ internal fun PhotoViewer(
     selected: Photo,
     library: PhotoLibrary,
     previews: PreviewCache,
+    darkTheme: Boolean,
     onSelect: (Photo) -> Unit,
     onClose: () -> Unit,
     onExport: (Photo) -> Unit,
@@ -82,7 +97,7 @@ internal fun PhotoViewer(
         photos.getOrNull(pager.settledPage)?.takeUnless { it.id == selected.id }?.let(onSelect)
     }
 
-    MaterialTheme(colorScheme = viewerColors) {
+    MaterialTheme(colorScheme = if (darkTheme) darkViewerColors else lightViewerColors) {
         Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(
@@ -114,7 +129,7 @@ internal fun PhotoViewer(
                     Box(
                         Modifier.fillMaxSize().swipeUpForInfo(navigationEnabled) { infoOpen = true }
                             .padding(horizontal = 12.dp).clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF0C1513)),
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (shown.isVideo) Text(stringResource(R.string.video_detail))
@@ -163,7 +178,7 @@ internal fun PhotoViewer(
             }
         }
 
-        if (infoOpen) PhotoInfoSheet(photo) { infoOpen = false }
+        if (infoOpen) PhotoInfoSheet(photo, darkTheme) { infoOpen = false }
     }
 }
 
@@ -221,7 +236,7 @@ private fun Filmstrip(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PhotoInfoSheet(photo: Photo, onDismiss: () -> Unit) {
+private fun PhotoInfoSheet(photo: Photo, darkTheme: Boolean, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val metadata = photo.metadata
     val date = captureDate(photo, FormatStyle.LONG)
@@ -240,11 +255,11 @@ private fun PhotoInfoSheet(photo: Photo, onDismiss: () -> Unit) {
         scrimColor = Color.Black.copy(alpha = 0.32f),
     ) {
         val view = LocalView.current
-        LaunchedEffect(view) {
+        LaunchedEffect(view, darkTheme) {
             val window = (view.parent as? DialogWindowProvider)?.window ?: return@LaunchedEffect
             val bars = WindowCompat.getInsetsController(window, view)
-            bars.isAppearanceLightStatusBars = false
-            bars.isAppearanceLightNavigationBars = false
+            bars.isAppearanceLightStatusBars = !darkTheme
+            bars.isAppearanceLightNavigationBars = !darkTheme
         }
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),

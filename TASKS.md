@@ -35,6 +35,10 @@ Drei weitere Android-Tests prüfen die Wiederverwendung je Vorschaugröße, die 
 
 Die Bildansicht zeigt die Vorschau mit Filmstreifen und öffnet die Fotoinfo per Aufwärtswisch oder Schaltfläche. Der HTTP-Mock bestätigt Aufnahmedatum, Originalauflösung und Dateigröße. Im Android-Emulator wurden der Aufwärtswisch, der Bildwechsel per Seitwärtswisch und Filmstreifen und der Export des gewählten Testbildes geprüft.
 
+## Mediathek und Farbschemata in 0.1.5
+
+Die Mediathek zeigt geladene Objekte und ein kompaktes Raster. Im Menü lassen sich größere Miniaturen wählen. Im Android-Emulator wurden das Nachladen von 9 auf 18 Objekte und der Wechsel zwischen fünf und drei Spalten geprüft. Raster, Bildansicht und Fotoinfo folgen dem Systemdesign.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

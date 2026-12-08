@@ -4,7 +4,6 @@
     <string name="welcome_detail">Durchsuche iCloud-Fotos und speichere Originale in einem Ordner deiner Wahl.</string>
     <string name="open_demo">Demo öffnen</string>
     <string name="demo_library">Demo-Mediathek</string>
-    <string name="demo_detail">Auf diesem Gerät erzeugte Testbilder.</string>
     <string name="library">iCloud-Fotos</string>
     <string name="detail">Fotodetails</string>
     <string name="back">Zurück</string>
@@ -66,4 +65,12 @@
     <string name="viewer_dimensions">Auflösung</string>
     <string name="viewer_dimensions_value">%1$d × %2$d px</string>
     <string name="viewer_size">Dateigröße</string>
+    <string name="library_heading">Mediathek</string>
+    <string name="library_options">Mediathek-Optionen</string>
+    <string name="library_large_tiles">Größere Miniaturen</string>
+    <string name="library_compact_tiles">Kompaktes Raster</string>
+    <plurals name="library_loaded">
+        <item quantity="one">%1$s geladenes Objekt</item>
+        <item quantity="other">%1$s geladene Objekte</item>
+    </plurals>
 </resources>

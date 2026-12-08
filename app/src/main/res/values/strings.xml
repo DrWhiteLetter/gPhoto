@@ -4,7 +4,6 @@
     <string name="welcome_detail">Browse iCloud Photos and save originals to a folder you choose.</string>
     <string name="open_demo">Open demo</string>
     <string name="demo_library">Demo library</string>
-    <string name="demo_detail">Sample images generated on this device.</string>
     <string name="library">iCloud Photos</string>
     <string name="detail">Photo details</string>
     <string name="back">Back</string>
@@ -66,4 +65,12 @@
     <string name="viewer_dimensions">Resolution</string>
     <string name="viewer_dimensions_value">%1$d × %2$d px</string>
     <string name="viewer_size">File size</string>
+    <string name="library_heading">Library</string>
+    <string name="library_options">Library options</string>
+    <string name="library_large_tiles">Larger thumbnails</string>
+    <string name="library_compact_tiles">Compact grid</string>
+    <plurals name="library_loaded">
+        <item quantity="one">%1$s item loaded</item>
+        <item quantity="other">%1$s items loaded</item>
+    </plurals>
 </resources>

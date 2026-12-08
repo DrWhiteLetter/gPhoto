@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -28,15 +29,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -48,6 +53,7 @@ import com.gphoto.core.FailureReason
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
+import java.text.NumberFormat
 import kotlinx.coroutines.CancellationException
 
 class MainActivity : ComponentActivity() {
@@ -57,22 +63,26 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val colors = if (isSystemInDarkTheme()) darkColorScheme(
-                primary = Color(0xFFA8DECE), surface = Color(0xFF13221F), surfaceContainer = Color(0xFF20342E),
+            val darkTheme = isSystemInDarkTheme()
+            val colors = if (darkTheme) darkColorScheme(
+                primary = Color(0xFFA8DECE), background = Color(0xFF101A18), surface = Color(0xFF13221F),
+                surfaceContainer = Color(0xFF20342E), onSurfaceVariant = Color(0xFFAFCDC3),
             ) else lightColorScheme(
-                primary = Color(0xFF205D50), onPrimary = Color.White, surface = Color(0xFFF9F7EE),
-                surfaceContainer = Color(0xFFE9EDE2), secondaryContainer = Color(0xFFDAE9DC),
+                primary = Color(0xFF205D50), onPrimary = Color.White, background = Color(0xFFF4F5EE),
+                surface = Color(0xFFF9F7EE), surfaceContainer = Color(0xFFE9EDE2),
+                secondaryContainer = Color(0xFFDAE9DC), onSurfaceVariant = Color(0xFF496259),
             )
-            MaterialTheme(colorScheme = colors) { PhotoApp(photos, window) }
+            MaterialTheme(colorScheme = colors) { PhotoApp(photos, window, darkTheme) }
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PhotoApp(model: PhotoViewModel, window: android.view.Window) {
+private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) {
     val state by model.state.collectAsStateWithLifecycle()
     val gridState = key(state.screen) { rememberLazyGridState() }
+    var compactGrid by rememberSaveable { mutableStateOf(true) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::saveTo)
     val back: (() -> Unit)? = when {
         state.selected != null -> if (state.busy == Action.Export) model::cancelExport else ({ model.select(null) })
@@ -83,19 +93,19 @@ private fun PhotoApp(model: PhotoViewModel, window: android.view.Window) {
     BackHandler(enabled = back != null) { back?.invoke() }
     val selected = state.selected
     if (selected != null) {
-        DisposableEffect(window) {
+        DisposableEffect(window, darkTheme) {
             val bars = WindowCompat.getInsetsController(window, window.decorView)
             val lightStatus = bars.isAppearanceLightStatusBars
             val lightNavigation = bars.isAppearanceLightNavigationBars
-            bars.isAppearanceLightStatusBars = false
-            bars.isAppearanceLightNavigationBars = false
+            bars.isAppearanceLightStatusBars = !darkTheme
+            bars.isAppearanceLightNavigationBars = !darkTheme
             onDispose {
                 bars.isAppearanceLightStatusBars = lightStatus
                 bars.isAppearanceLightNavigationBars = lightNavigation
             }
         }
         PhotoViewer(
-            state = state, selected = selected, library = model.library, previews = model.previews,
+            state = state, selected = selected, library = model.library, previews = model.previews, darkTheme = darkTheme,
             onSelect = model::select,
             onClose = { model.select(null) },
             onExport = { photo ->
@@ -108,33 +118,27 @@ private fun PhotoApp(model: PhotoViewModel, window: android.view.Window) {
     }
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(when {
-                    state.screen == Screen.Demo -> R.string.demo_library
-                    state.screen == Screen.Cloud -> R.string.library
-                    state.screen == Screen.Verification -> R.string.two_factor
-                    else -> R.string.app_name
-                })) },
-                navigationIcon = {
-                    if (back != null) IconButton(onClick = back, enabled = state.busy == null) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
-                    }
-                },
-                actions = {
-                    if (state.screen == Screen.Cloud) {
-                        TextButton(onClick = model::signOut, enabled = state.busy == null) {
-                            Text(stringResource(R.string.sign_out))
+            if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
+                LibraryHeader(state, model, compactGrid, onGridDensityChange = { compactGrid = !compactGrid })
+            } else {
+                TopAppBar(
+                    title = { Text(stringResource(if (state.screen == Screen.Verification) R.string.two_factor else R.string.app_name)) },
+                    navigationIcon = {
+                        if (state.screen == Screen.Login || state.screen == Screen.Verification) {
+                            IconButton(onClick = model::signOut, enabled = state.busy == null) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             state.busy?.let { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             when (state.screen) {
                 Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
-                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState)
+                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState, compactGrid)
             }
         }
     }
@@ -232,20 +236,81 @@ private fun Verify(state: PhotoState, model: PhotoViewModel) {
 }
 
 @Composable
-private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGridState) {
+private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, compact: Boolean, onGridDensityChange: () -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val count = state.page.photos.size
+    val locale = LocalConfiguration.current.locales[0]
+    val countText = remember(count, locale) { NumberFormat.getIntegerInstance(locale).format(count) }
+
+    Surface(color = MaterialTheme.colorScheme.surface) {
+        Row(
+            Modifier.fillMaxWidth().statusBarsPadding().padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (state.screen == Screen.Demo) {
+                IconButton(onClick = model::leaveDemo, enabled = state.busy == null) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+                }
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                Text(
+                    stringResource(if (state.screen == Screen.Demo) R.string.demo_library else R.string.library_heading),
+                    style = MaterialTheme.typography.headlineMedium,
+                )
+                Text(
+                    pluralStringResource(R.plurals.library_loaded, count, countText),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Box {
+                FilledTonalIconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Filled.MoreVert, stringResource(R.string.library_options))
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(if (compact) R.string.library_large_tiles else R.string.library_compact_tiles)) },
+                        onClick = {
+                            menuOpen = false
+                            onGridDensityChange()
+                        },
+                    )
+                    if (state.screen == Screen.Cloud) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.refresh)) },
+                            enabled = state.busy == null,
+                            onClick = {
+                                menuOpen = false
+                                model.refresh()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.sign_out)) },
+                            enabled = state.busy == null,
+                            onClick = {
+                                menuOpen = false
+                                model.signOut()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, compact: Boolean) {
     val photos = state.page.photos
     LazyVerticalGrid(
         state = gridState,
-        columns = GridCells.Adaptive(116.dp), contentPadding = PaddingValues(16.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+        columns = GridCells.Adaptive(if (compact) 72.dp else 116.dp),
+        contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Column(Modifier.padding(bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (state.screen == Screen.Demo) Text(stringResource(R.string.demo_detail), style = MaterialTheme.typography.bodyMedium)
-                else if (photos.isNotEmpty() && state.feedback == null) {
-                    TextButton(onClick = model::refresh, enabled = state.busy == null) { Text(stringResource(R.string.refresh)) }
-                }
-                state.feedback?.let { feedback ->
+        state.feedback?.let { feedback ->
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     FeedbackCard(feedback)
                     if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
                         Button(onClick = model::approve, enabled = state.busy == null) {
@@ -256,7 +321,7 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGri
             }
         }
         items(photos, key = Photo::id) { photo ->
-            val shape = RoundedCornerShape(9.dp)
+            val shape = RoundedCornerShape(if (compact) 3.dp else 7.dp)
             Box(
                 Modifier.fillMaxWidth().aspectRatio(1f).clip(shape).background(MaterialTheme.colorScheme.surfaceContainer)
                     .clickable(enabled = state.busy == null, onClickLabel = stringResource(R.string.detail)) { model.select(photo) },
