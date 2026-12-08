@@ -292,6 +292,80 @@ class AppleProtocolTest {
         }
     }
 
+    @Test
+    fun `trash updates exactly the selected asset revision and requires explicit confirmation`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("alpha", "beta"))
+            val photos = library.page(0).photos
+            repeat(2) { server.recorded() }
+            val selected = photos.last()
+            assertTrue(library.canMoveToTrash(selected))
+            server.enqueue(json("""{"records":[{"recordType":"CPLAsset","recordName":"beta","fields":{"isDeleted":{"value":1}}}]}"""))
+            library.moveToTrash(selected)
+
+            val request = server.recorded()
+            assertTrue(request.requestUrl?.encodedPath.orEmpty().endsWith("/production/private/records/modify"))
+            assertEquals("POST", request.method)
+            val payload = JsonParser.parseString(request.body.readUtf8()).asJsonObject
+            assertTrue(payload["atomic"].asBoolean)
+            assertEquals("PrimarySync", payload["zoneID"].asJsonObject["zoneName"].asString)
+            val operation = payload["operations"].asJsonArray.single().asJsonObject
+            assertEquals("update", operation["operationType"].asString)
+            val record = operation["record"].asJsonObject
+            assertEquals("beta", record["recordName"].asString)
+            assertEquals("asset-beta-revision", record["recordChangeTag"].asString)
+            val fields = record["fields"].asJsonObject
+            assertEquals(setOf("isDeleted"), fields.keySet())
+            assertEquals(1, fields["isDeleted"].asJsonObject["value"].asInt)
+            assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test
+    fun `trash rejects stale revisions and does not replay an unconfirmed update`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("alpha"))
+            val photo = library.page(0).photos.single()
+            repeat(2) { server.recorded() }
+
+            server.enqueue(MockResponse().setResponseCode(409))
+            val rejected = assertFailsWith<AppleFailure> { library.moveToTrash(photo) }
+            assertEquals(FailureReason.TrashRejected, rejected.reason)
+            assertEquals(409, rejected.httpStatus)
+            assertEquals(ApplePhase.Trash, rejected.phase)
+            server.recorded()
+
+            server.enqueue(json("""{"records":[{"recordType":"CPLAsset","recordName":"other","fields":{"isDeleted":{"value":1}}}]}"""))
+            val unconfirmed = assertFailsWith<AppleFailure> { library.moveToTrash(photo) }
+            assertEquals(FailureReason.TrashUnconfirmed, unconfirmed.reason)
+            server.recorded()
+
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+            val interrupted = assertFailsWith<AppleFailure> { library.moveToTrash(photo) }
+            assertEquals(FailureReason.TrashUnconfirmed, interrupted.reason)
+            assertTrue(server.recorded().requestUrl?.encodedPath.orEmpty().endsWith("/records/modify"))
+            assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test
+    fun `an asset without a revision cannot be moved to trash`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("alpha", revision = false))
+            val photo = library.page(0).photos.single()
+            repeat(2) { server.recorded() }
+            assertFalse(library.canMoveToTrash(photo))
+            assertEquals(FailureReason.TrashRejected, assertFailsWith<AppleFailure> { library.moveToTrash(photo) }.reason)
+            assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+        }
+    }
+
     private fun MockWebServer.client(store: MemoryStore = MemoryStore()) =
         AppleClient(store, AppleClient.Endpoints(url("/auth"), url("/setup"), true),
             OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build())
@@ -326,11 +400,12 @@ class AppleProtocolTest {
         enqueue(account())
     }
 
-    private fun MockWebServer.records(vararg ids: String, video: String? = null, bytes: Int = 8): MockResponse {
+    private fun MockWebServer.records(vararg ids: String, video: String? = null, bytes: Int = 8, revision: Boolean = true): MockResponse {
         val entries = ids.joinToString(",") { id ->
             val type = if (id == video) "public.mpeg-4" else "public.jpeg"
+            val changeTag = if (revision) """"recordChangeTag":"asset-$id-revision",""" else ""
             """
-            {"recordType":"CPLAsset","recordName":"$id","fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":1700000000000}}},
+            {"recordType":"CPLAsset","recordName":"$id",${changeTag}"fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":1700000000000}}},
             {"recordType":"CPLMaster","recordName":"m-$id","fields":{
                 "filenameEnc":{"value":"c2FtcGxlLmpwZw=="},"resOriginalFileType":{"value":"$type"},
                 "resOriginalWidth":{"value":4032},"resOriginalHeight":{"value":3024},

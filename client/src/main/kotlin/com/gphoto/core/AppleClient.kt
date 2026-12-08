@@ -200,6 +200,22 @@ class AppleClient internal constructor(
         PhotoQuery(current, result)
     }
 
+    internal suspend fun updatePhoto(session: Services, mutation: Map<String, Any>): JsonObject = withPhotoService { current ->
+        if (session !== current) throw AppleFailure(FailureReason.TrashRejected, phase = ApplePhase.Trash)
+        if (!photoAuthorized) throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
+        try {
+            request(requireNotNull(current.photos), PHOTO_MODIFY, "POST", mutation,
+                current.parameters() + ("remapEnums" to "true"), photos = true).objectBody()
+        } catch (failure: AppleFailure) {
+            if (failure.reason in setOf(FailureReason.Network, FailureReason.InvalidResponse) ||
+                (failure.httpStatus ?: 0) >= 500
+            ) {
+                throw AppleFailure(FailureReason.TrashUnconfirmed, failure.httpStatus, ApplePhase.Trash)
+            }
+            throw failure
+        }
+    }
+
     private suspend fun <T> withPhotoService(action: suspend (Services) -> T): T = mutex.withLock {
         try {
             action(requirePhotosService())
@@ -316,6 +332,7 @@ class AppleClient internal constructor(
         auth: Boolean = false, parseBody: Boolean = true, photos: Boolean = false,
     ): Reply {
         val phase = when {
+            path == PHOTO_MODIFY -> ApplePhase.Trash
             photos -> ApplePhase.Photos
             path.startsWith("/verify/") -> ApplePhase.Verification
             path == "/2sv/trust" -> ApplePhase.Trust
@@ -384,12 +401,15 @@ class AppleClient internal constructor(
     }
 
     private fun Reply.requireSuccess() {
+        if (phase == ApplePhase.Trash && status in listOf(400, 409, 412)) {
+            throw AppleFailure(FailureReason.TrashRejected, status, phase)
+        }
         when (status) {
             in 200..299 -> Unit
             401, 421 -> throw AppleFailure(FailureReason.Reauthenticate, status, phase)
             423 -> throw AppleFailure(FailureReason.ApprovalRequired, status, phase)
             403 -> throw AppleFailure(
-                if (phase == ApplePhase.Photos || phase == ApplePhase.Approval) FailureReason.PhotoAccessDenied
+                if (phase in setOf(ApplePhase.Photos, ApplePhase.Approval, ApplePhase.Trash)) FailureReason.PhotoAccessDenied
                 else FailureReason.SignInRejected, status, phase,
             )
             429, in 500..599 -> throw AppleFailure(FailureReason.ServiceUnavailable, status, phase)
@@ -450,7 +470,9 @@ class AppleClient internal constructor(
     }
 
     private companion object {
-        const val PHOTO_QUERY = "/database/1/com.apple.photos.cloud/production/private/records/query"
+        const val PHOTO_RECORDS = "/database/1/com.apple.photos.cloud/production/private/records"
+        const val PHOTO_QUERY = "$PHOTO_RECORDS/query"
+        const val PHOTO_MODIFY = "$PHOTO_RECORDS/modify"
         const val ORIGIN = "https://www.icloud.com"
         const val CLIENT_ID = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
         const val SESSION_TOKEN = "X-Apple-Session-Token"

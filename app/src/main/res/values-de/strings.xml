@@ -73,4 +73,13 @@
         <item quantity="one">%1$s geladenes Objekt</item>
         <item quantity="other">%1$s geladene Objekte</item>
     </plurals>
+    <string name="cancel">Abbrechen</string>
+    <string name="trash_action">In den Papierkorb</string>
+    <string name="trash_confirm">Verschieben</string>
+    <string name="trash_confirm_cloud">%1$s in iCloud-Fotos nach „Zuletzt gelöscht“ verschieben? Das Objekt verschwindet auch auf deinen anderen Geräten aus der Mediathek.</string>
+    <string name="trash_confirm_demo">%1$s aus dieser Demo-Sitzung entfernen?</string>
+    <string name="trash_done">Nach „Zuletzt gelöscht“ verschoben.</string>
+    <string name="trash_demo_done">Aus der Demo-Mediathek entfernt.</string>
+    <string name="error_trash_rejected">Das Objekt konnte nicht nach „Zuletzt gelöscht“ verschoben werden. Aktualisiere die Mediathek und versuche es erneut.</string>
+    <string name="error_trash_unconfirmed">Das Verschieben konnte nicht bestätigt werden. Aktualisiere die Mediathek und prüfe, ob das Objekt noch angezeigt wird.</string>
 </resources>

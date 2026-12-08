@@ -8,7 +8,7 @@ import java.io.OutputStream
 import java.time.Instant
 import java.util.Base64
 
-class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess {
+class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess, PhotoTrash {
     override suspend fun requestPhotoAccess() = client.requestPhotoAccess()
 
     override suspend fun page(cursor: Long): PhotoPage {
@@ -19,9 +19,9 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
                 "filterBy" to listOf(filter("direction", "STRING", "ASCENDING"), filter("startRank", "INT64", cursor)),
             ),
             "resultsLimit" to 2 * PAGE_SIZE,
-            "desiredKeys" to listOf("masterRef", "filenameEnc", "itemType", "resOriginalRes",
+            "desiredKeys" to listOf("masterRef", "recordChangeTag", "filenameEnc", "itemType", "resOriginalRes",
                 "resOriginalFileType", "resOriginalWidth", "resOriginalHeight", "assetDate", "resJPEGThumbRes", "resJPEGMedRes", "resJPEGLargeRes", "resVidSmallRes"),
-            "zoneID" to mapOf("zoneName" to "PrimarySync", "zoneType" to "REGULAR_CUSTOM_ZONE"),
+            "zoneID" to PRIMARY_ZONE,
         ))
         val body = result.json
         val error = body.string("serverErrorCode")
@@ -47,6 +47,36 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         if (records.isNotEmpty() && photos.isEmpty()) invalidResponse()
         // The Photos rank counts returned assets, including repetitions, independent of UI deduplication.
         return PhotoPage(photos, (cursor + assets.size).takeIf { assets.isNotEmpty() && it > cursor })
+    }
+
+    override fun canMoveToTrash(photo: Photo) = photo.sources?.trashRecord != null
+
+    override suspend fun moveToTrash(photo: Photo) {
+        val sources = photo.sources
+        val target = sources?.trashRecord ?: throw AppleFailure(FailureReason.TrashRejected, phase = ApplePhase.Trash)
+        val reply = client.updatePhoto(sources.session, mapOf(
+            "atomic" to true,
+            "zoneID" to target.zone,
+            "operations" to listOf(mapOf(
+                "operationType" to "update",
+                "record" to mapOf(
+                    "recordName" to photo.id,
+                    "recordType" to "CPLAsset",
+                    "recordChangeTag" to target.changeTag,
+                    "fields" to mapOf("isDeleted" to mapOf("value" to 1)),
+                ),
+            )),
+        ))
+        val record = (reply.get("records") as? JsonArray)?.singleOrNull() as? JsonObject
+        if (reply.string("serverErrorCode") != null || record?.string("serverErrorCode") != null) {
+            throw AppleFailure(FailureReason.TrashRejected, phase = ApplePhase.Trash)
+        }
+        if (record?.string("recordName") != photo.id ||
+            record.string("recordType") != "CPLAsset" ||
+            (record.value("isDeleted") as? JsonPrimitive)?.asString != "1"
+        ) {
+            throw AppleFailure(FailureReason.TrashUnconfirmed, phase = ApplePhase.Trash)
+        }
     }
 
     override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray? {
@@ -124,7 +154,16 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
             height = (master.value("resOriginalHeight") as? JsonPrimitive)?.asString?.toIntOrNull()?.takeIf { it > 0 },
             bytes = original?.string("size")?.toLongOrNull()?.takeIf { it >= 0 },
         )
-        return Photo(id, filename, mime, video, metadata, MediaSources(session, thumb, detail, original?.string("downloadURL")))
+        val sources = MediaSources(session, thumb, detail, original?.string("downloadURL"), trashRecord(asset))
+        return Photo(id, filename, mime, video, metadata, sources)
+    }
+
+    private fun trashRecord(asset: JsonObject): TrashRecord? {
+        val changeTag = asset.string("recordChangeTag") ?: return null
+        val zone = asset.get("zoneID") as? JsonObject ?: return TrashRecord(changeTag, PRIMARY_ZONE)
+        if (zone.string("zoneName") != PRIMARY_ZONE["zoneName"]) return null
+        val owner = zone.string("ownerRecordName")
+        return TrashRecord(changeTag, if (owner == null) PRIMARY_ZONE else PRIMARY_ZONE + ("ownerRecordName" to owner))
     }
 
     private fun resource(key: String, asset: JsonObject, master: JsonObject): String? =
@@ -140,6 +179,7 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
 
     private companion object {
         const val PAGE_SIZE = 30
+        val PRIMARY_ZONE = mapOf("zoneName" to "PrimarySync", "zoneType" to "REGULAR_CUSTOM_ZONE")
     }
 }
 
@@ -150,4 +190,7 @@ internal class MediaSources(
     val thumbnail: String?,
     val detail: String?,
     val original: String?,
+    val trashRecord: TrashRecord?,
 )
+
+internal class TrashRecord(val changeTag: String, val zone: Map<String, String>)

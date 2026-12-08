@@ -28,6 +28,11 @@ interface PhotoLibrary {
     suspend fun download(photo: Photo, destination: OutputStream)
 }
 
+interface PhotoTrash {
+    fun canMoveToTrash(photo: Photo): Boolean
+    suspend fun moveToTrash(photo: Photo)
+}
+
 interface PhotoAccess {
     suspend fun requestPhotoAccess()
 }
@@ -63,11 +68,17 @@ data class LibraryPage(
         (photos + page.photos).distinctBy(Photo::id),
         page.nextCursor,
     )
+
+    fun remove(photoId: String): LibraryPage {
+        if (photos.none { it.id == photoId }) return this
+        return LibraryPage(photos.filterNot { it.id == photoId }, nextCursor?.minus(1)?.coerceAtLeast(0))
+    }
 }
 
 enum class FailureReason {
     SignInRejected, AccountConfirmation, InvalidCode, Reauthenticate, WebAccess,
     ApprovalRequired, PhotoAccessDenied, ServiceUnavailable, InvalidResponse, Network,
+    TrashRejected, TrashUnconfirmed,
 }
 
 class AppleFailure(
@@ -76,6 +87,6 @@ class AppleFailure(
     val phase: ApplePhase? = null,
 ) : IOException(reason.name)
 
-enum class ApplePhase { Setup, SignIn, Verification, Trust, Restore, Photos, Approval, Media }
+enum class ApplePhase { Setup, SignIn, Verification, Trust, Restore, Photos, Approval, Media, Trash }
 
 internal fun invalidResponse(): Nothing = throw AppleFailure(FailureReason.InvalidResponse)

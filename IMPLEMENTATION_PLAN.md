@@ -18,3 +18,8 @@
 ## Export auf Android
 
 Die Android-Ordnerauswahl liefert eine temporäre Freigabe für den Zielordner. Die App legt das Zieldokument nach vollständiger Übertragung des Originals an. Fehler und aktiver Abbruch entfernen die Staging-Datei und, falls bereits angelegt, das Teildokument über den Zielanbieter. Nach einem Prozessabbruch räumt der nächste App-Start verbliebene private Staging-Dateien auf. Ein Prozessabbruch während der Kopie zum Zielanbieter kann ein Teildokument im gewählten Ordner hinterlassen.
+
+
+## Verschieben nach „Zuletzt gelöscht“
+
+gPhoto aktualisiert ausschließlich das ausgewählte CPLAsset in der privaten Zone `PrimarySync`. Die Anfrage setzt nach Bestätigung das Feld `isDeleted` und verwendet die Revision des ausgewählten Assets. Der Eintrag verschwindet aus dem Raster, sobald die Antwort genau dieses Objekt mit gesetztem Feld bestätigt. Bei unklarer Antwort bleibt der Eintrag sichtbar und die App empfiehlt eine Aktualisierung der Mediathek. Der HTTP-Client wiederholt den Schreibvorgang nicht automatisch. Die Wiederherstellung erfolgt über iCloud-Fotos. [PyiCloud Fotos-Quellcode](https://github.com/timlaing/pyicloud/blob/09c5e4790469d8b0230dd0ec57b98e4b28892baa/pyicloud/services/photos/service.py#L2621-L2675) · [Apple zum Wiederherstellen von Fotos](https://support.apple.com/de-de/guide/icloud/-mm08b49040b5/icloud)

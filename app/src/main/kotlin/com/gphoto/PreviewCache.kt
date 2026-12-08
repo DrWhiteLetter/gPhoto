@@ -45,6 +45,11 @@ internal class PreviewCache(maxBytes: Int = 32 * 1024 * 1024) {
         }
     }
 
+    fun remove(library: PhotoLibrary, photo: Photo) = synchronized(entries) {
+        generation++
+        PreviewSize.entries.forEach { entries.remove(Key(library, photo, it)) }
+    }
+
     fun clear() = synchronized(entries) {
         generation++
         entries.evictAll()

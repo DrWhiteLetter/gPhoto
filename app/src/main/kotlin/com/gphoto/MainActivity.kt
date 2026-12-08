@@ -83,6 +83,14 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val state by model.state.collectAsStateWithLifecycle()
     val gridState = key(state.screen) { rememberLazyGridState() }
     var compactGrid by rememberSaveable { mutableStateOf(true) }
+    val snackbar = remember { SnackbarHostState() }
+    val trashedMessage = stringResource(if (state.screen == Screen.Demo) R.string.trash_demo_done else R.string.trash_done)
+    LaunchedEffect(state.trashed) {
+        if (state.trashed) {
+            snackbar.showSnackbar(trashedMessage)
+            model.dismissTrashNotice()
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::saveTo)
     val back: (() -> Unit)? = when {
         state.selected != null -> if (state.busy == Action.Export) model::cancelExport else ({ model.select(null) })
@@ -113,10 +121,13 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                 picker.launch(null)
             },
             onCancelExport = model::cancelExport,
+            canMoveToTrash = model.trash::canMoveToTrash,
+            onMoveToTrash = model::moveToTrash,
         )
         return
     }
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
                 LibraryHeader(state, model, compactGrid, onGridDensityChange = { compactGrid = !compactGrid })
@@ -397,6 +408,7 @@ internal fun FeedbackCard(feedback: Feedback) {
         ApplePhase.Photos -> R.string.library
         ApplePhase.Approval -> R.string.approve
         ApplePhase.Media -> R.string.phase_media
+        ApplePhase.Trash -> R.string.trash_action
     }) } ?: operation
     val message = stringResource(when (feedback.reason) {
         FailureReason.SignInRejected -> R.string.error_sign_in
@@ -409,6 +421,8 @@ internal fun FeedbackCard(feedback: Feedback) {
         FailureReason.ServiceUnavailable -> R.string.error_service
         FailureReason.InvalidResponse -> R.string.error_response
         FailureReason.Network -> R.string.error_network
+        FailureReason.TrashRejected -> R.string.error_trash_rejected
+        FailureReason.TrashUnconfirmed -> R.string.error_trash_unconfirmed
         null -> if (feedback.action == Action.Export) R.string.error_export else R.string.error_generic
     })
     val status = feedback.status?.let { stringResource(R.string.diagnosis_http, it) }

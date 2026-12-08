@@ -16,7 +16,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -24,10 +26,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -84,6 +89,8 @@ internal fun PhotoViewer(
     onClose: () -> Unit,
     onExport: (Photo) -> Unit,
     onCancelExport: () -> Unit,
+    canMoveToTrash: (Photo) -> Boolean,
+    onMoveToTrash: (Photo) -> Unit,
 ) {
     val photos = state.page.photos
     val initialPage = photos.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
@@ -91,6 +98,7 @@ internal fun PhotoViewer(
     val photo = photos.getOrNull(pager.currentPage) ?: selected
     val scope = rememberCoroutineScope()
     var infoOpen by rememberSaveable { mutableStateOf(false) }
+    var trashCandidate by remember { mutableStateOf<Photo?>(null) }
     val navigationEnabled = state.busy == null && state.pendingExport == null
 
     LaunchedEffect(pager.settledPage) {
@@ -140,11 +148,8 @@ internal fun PhotoViewer(
                 Filmstrip(photos, photo, library, previews, navigationEnabled) { index ->
                     scope.launch { pager.animateScrollToPage(index) }
                 }
-                if (state.busy == Action.Export) {
+                if (state.busy == Action.Export || state.busy == Action.Trash) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
-                    TextButton(onClick = onCancelExport, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                        Text(stringResource(R.string.cancel_export))
-                    }
                 }
                 if (state.exported) {
                     Text(
@@ -156,29 +161,79 @@ internal fun PhotoViewer(
                     Box(Modifier.padding(horizontal = 16.dp)) { FeedbackCard(it) }
                 }
                 Row(
-                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FilledTonalButton(
-                        onClick = { infoOpen = true }, modifier = Modifier.weight(1f),
-                        enabled = navigationEnabled && !pager.isScrollInProgress,
-                    ) {
-                        Icon(Icons.Filled.Info, contentDescription = null, modifier = Modifier.size(19.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(R.string.viewer_info))
+                    val actionsEnabled = navigationEnabled && !pager.isScrollInProgress
+                    ViewerAction(
+                        icon = rememberVectorPainter(Icons.Outlined.Info),
+                        label = stringResource(R.string.viewer_info),
+                        enabled = actionsEnabled,
+                        onClick = { infoOpen = true },
+                    )
+                    when {
+                        state.busy == Action.Export -> ViewerAction(
+                            icon = rememberVectorPainter(Icons.Filled.Close),
+                            label = stringResource(R.string.cancel_export),
+                            enabled = true,
+                            onClick = onCancelExport,
+                        )
+                        !photo.isVideo -> ViewerAction(
+                            icon = painterResource(R.drawable.ic_download),
+                            label = stringResource(R.string.export),
+                            enabled = actionsEnabled,
+                            onClick = { onExport(photo) },
+                        )
                     }
-                    if (!photo.isVideo) {
-                        Button(
-                            onClick = { onExport(photo) }, modifier = Modifier.weight(1.35f),
-                            enabled = navigationEnabled && !pager.isScrollInProgress,
-                        ) { Text(stringResource(R.string.export)) }
+                    if (state.busy != Action.Export && canMoveToTrash(photo)) {
+                        ViewerAction(
+                            icon = rememberVectorPainter(Icons.Outlined.Delete),
+                            label = stringResource(R.string.trash_action),
+                            enabled = actionsEnabled,
+                            onClick = { trashCandidate = photo },
+                        )
                     }
                 }
             }
         }
 
         if (infoOpen) PhotoInfoSheet(photo, darkTheme) { infoOpen = false }
+        trashCandidate?.let { candidate ->
+            AlertDialog(
+                onDismissRequest = { trashCandidate = null },
+                icon = { Icon(Icons.Outlined.Delete, contentDescription = null) },
+                title = { Text(stringResource(R.string.trash_action)) },
+                text = {
+                    val message = if (state.screen == Screen.Demo) R.string.trash_confirm_demo else R.string.trash_confirm_cloud
+                    Text(stringResource(message, photoTitle(candidate)))
+                },
+                dismissButton = {
+                    TextButton(onClick = { trashCandidate = null }) { Text(stringResource(R.string.cancel)) }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        trashCandidate = null
+                        onMoveToTrash(candidate)
+                    }) { Text(stringResource(R.string.trash_confirm)) }
+                },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ViewerAction(icon: Painter, label: String, enabled: Boolean, onClick: () -> Unit) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+        enableUserInput = enabled,
+    ) {
+        IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
+            Icon(icon, contentDescription = label, modifier = Modifier.size(24.dp))
+        }
     }
 }
 

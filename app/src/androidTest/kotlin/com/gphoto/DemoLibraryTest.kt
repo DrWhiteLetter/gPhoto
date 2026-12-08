@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.gphoto.core.ExportTarget
+import com.gphoto.core.LibraryPage
 import com.gphoto.core.PhotoExporter
 import com.gphoto.core.PreviewSize
 import java.io.ByteArrayOutputStream
@@ -57,6 +58,21 @@ class DemoLibraryTest {
         } finally {
             directory.deleteRecursively()
         }
+    }
+
+    @Test
+    fun movingToTrashKeepsTheNextPageAtTheCorrectRank() = runBlocking {
+        val demo = DemoLibrary()
+        val first = demo.page(0)
+        val photo = first.photos.first()
+        demo.moveToTrash(photo)
+
+        val remaining = LibraryPage().append(first).remove(photo.id)
+        assertFalse(demo.canMoveToTrash(photo))
+        assertEquals(8, remaining.photos.size)
+        val second = demo.page(requireNotNull(remaining.nextCursor))
+        assertEquals("demo-10", second.photos.first().id)
+        assertEquals(17, remaining.append(second).photos.size)
     }
 
     private fun assertDimensions(bytes: ByteArray, width: Int, height: Int) {

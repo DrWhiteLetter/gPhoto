@@ -39,6 +39,10 @@ Die Bildansicht zeigt die Vorschau mit Filmstreifen und öffnet die Fotoinfo per
 
 Die Mediathek zeigt geladene Objekte und ein kompaktes Raster. Im Menü lassen sich größere Miniaturen wählen. Im Android-Emulator wurden das Nachladen von 9 auf 18 Objekte und der Wechsel zwischen fünf und drei Spalten geprüft. Raster, Bildansicht und Fotoinfo folgen dem Systemdesign.
 
+## Symbolleiste und Papierkorb in 0.1.6
+
+Fotoinfo, Originalexport und Papierkorb sind per Symbol erreichbar. Im Demo-Ablauf blieben Foto und Objektzahl nach Abbruch unverändert. Nach Bestätigung sank die Zahl von neun auf acht und die zweite Seite ließ sich vollständig nachladen. Der Export über das Download-Symbol speicherte das ausgewählte JPEG. Drei HTTP-Mocks prüfen die bedingte Aktualisierung, fehlende oder veraltete Revisionen, die Bestätigung des richtigen Assets und den Verzicht auf automatische Wiederholung bei Verbindungsabbruch. Die Live-Prüfung des Verschiebens und der Wiederherstellung setzt ein dafür freigegebenes synthetisches Testobjekt voraus.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

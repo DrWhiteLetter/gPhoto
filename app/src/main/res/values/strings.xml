@@ -73,4 +73,13 @@
         <item quantity="one">%1$s item loaded</item>
         <item quantity="other">%1$s items loaded</item>
     </plurals>
+    <string name="cancel">Cancel</string>
+    <string name="trash_action">Move to trash</string>
+    <string name="trash_confirm">Move</string>
+    <string name="trash_confirm_cloud">Move %1$s to Recently Deleted in iCloud Photos? This also removes the item from the library on your other devices.</string>
+    <string name="trash_confirm_demo">Remove %1$s from this demo session?</string>
+    <string name="trash_done">Moved to Recently Deleted.</string>
+    <string name="trash_demo_done">Removed from the demo library.</string>
+    <string name="error_trash_rejected">The item could not be moved to Recently Deleted. Refresh the library and try again.</string>
+    <string name="error_trash_unconfirmed">The move could not be confirmed. Refresh the library to check whether the item is still there.</string>
 </resources>

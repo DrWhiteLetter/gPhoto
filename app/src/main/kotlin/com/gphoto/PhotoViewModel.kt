@@ -16,6 +16,7 @@ import com.gphoto.core.LibraryPage
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoExporter
 import com.gphoto.core.PhotoLibrary
+import com.gphoto.core.PhotoTrash
 import com.gphoto.core.SessionState
 import com.gphoto.core.TwoFactorChallenge
 import java.io.File
@@ -34,7 +35,7 @@ internal enum class Screen { Welcome, Login, Verification, Demo, Cloud }
 internal enum class Action(@StringRes val title: Int) {
     Restore(R.string.restore), SignIn(R.string.sign_in), SendCode(R.string.send_code),
     Verify(R.string.verify), Library(R.string.library), Approval(R.string.approve), Preview(R.string.preview),
-    Export(R.string.export), SignOut(R.string.sign_out),
+    Export(R.string.export), SignOut(R.string.sign_out), Trash(R.string.trash_action),
 }
 
 internal data class Feedback(val action: Action, val reason: FailureReason? = null, val status: Int? = null, val phase: ApplePhase? = null) {
@@ -60,17 +61,19 @@ internal data class PhotoState(
     val pendingExport: Photo? = null,
     val feedback: Feedback? = null,
     val exported: Boolean = false,
+    val trashed: Boolean = false,
 )
 
 internal class PhotoViewModel(application: Application) : AndroidViewModel(application) {
     private val account = AppleClient(KeystoreSessionStore(application, "apple-photos"))
     private val cloud = ApplePhotoLibrary(account)
-    private val demo = DemoLibrary()
+    private var demo = DemoLibrary()
     private val exporter = PhotoExporter(File(application.cacheDir, "photo-export"))
     private val mutable = MutableStateFlow(PhotoState())
     val state = mutable.asStateFlow()
     val previews = PreviewCache()
     val library: PhotoLibrary get() = if (mutable.value.screen == Screen.Demo) demo else cloud
+    val trash: PhotoTrash get() = if (mutable.value.screen == Screen.Demo) demo else cloud
     private var operation: Job? = null
 
     private val stageCleanup = viewModelScope.async(Dispatchers.IO) { exporter.discardAbandonedStages() }
@@ -96,6 +99,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             if (state.value.busy == Action.Restore) operation?.cancelAndJoin()
             if (state.value.screen != Screen.Welcome || state.value.busy != null) return@launch
+            demo = DemoLibrary()
             mutable.value = PhotoState(screen = Screen.Demo)
             nextPage()
         }
@@ -180,6 +184,19 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    fun moveToTrash(photo: Photo) {
+        if (state.value.selected?.id != photo.id || state.value.pendingExport != null || !trash.canMoveToTrash(photo)) return
+        work(Action.Trash) {
+            trash.moveToTrash(photo)
+            previews.remove(library, photo)
+            mutable.value = state.value.copy(page = state.value.page.remove(photo.id), selected = null, trashed = true)
+        }
+    }
+
+    fun dismissTrashNotice() {
+        mutable.value = state.value.copy(trashed = false)
+    }
+
     fun beginExport(photo: Photo) {
         if (state.value.busy == null) mutable.value = state.value.copy(pendingExport = photo, exported = false, feedback = null)
     }
@@ -215,7 +232,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
 
     private fun work(action: Action, execute: suspend () -> Unit) {
         if (state.value.busy != null) return
-        mutable.value = state.value.copy(busy = action, feedback = null, exported = false)
+        mutable.value = state.value.copy(busy = action, feedback = null, exported = false, trashed = false)
         operation = viewModelScope.launch {
             try {
                 execute()

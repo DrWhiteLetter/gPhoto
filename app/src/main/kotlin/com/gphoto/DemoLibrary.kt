@@ -9,6 +9,7 @@ import android.graphics.Shader
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoPage
+import com.gphoto.core.PhotoTrash
 import com.gphoto.core.PhotoMetadata
 import com.gphoto.core.PreviewSize
 import java.io.ByteArrayOutputStream
@@ -20,8 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Seeded landscape illustrations. All renditions are generated locally from the same seed. */
-internal class DemoLibrary : PhotoLibrary {
-    private val photos = (1..18).map { number ->
+internal class DemoLibrary : PhotoLibrary, PhotoTrash {
+    private var photos = (1..18).map { number ->
         Photo(
             "demo-$number", "gPhoto-%02d.jpg".format(java.util.Locale.ROOT, number), "image/jpeg",
             metadata = PhotoMetadata(Instant.parse("2026-01-18T12:00:00Z").minus(number.toLong(), ChronoUnit.DAYS), 1800, 1440),
@@ -32,6 +33,13 @@ internal class DemoLibrary : PhotoLibrary {
         val offset = cursor.toInt().coerceIn(0, photos.size)
         val page = photos.drop(offset).take(9)
         return PhotoPage(page, (offset + page.size).toLong().takeIf { it < photos.size })
+    }
+
+    override fun canMoveToTrash(photo: Photo) = photos.any { it.id == photo.id }
+
+    override suspend fun moveToTrash(photo: Photo) {
+        check(canMoveToTrash(photo))
+        photos = photos.filterNot { it.id == photo.id }
     }
 
     override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray = ByteArrayOutputStream().use { output ->
