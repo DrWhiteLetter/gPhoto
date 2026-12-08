@@ -1,0 +1,16 @@
+# Umsetzungsplan für gPhoto
+
+## Architektur und Reihenfolge
+
+1. Eigenständiges Android-Projekt (Kotlin, Compose, Material 3, SDK 36) mit eigener App-ID und Gradle-Wrapper einrichten.
+2. Android-freie Schnittstellen für Apple-Sitzung und Fotos definieren. SRP, 2FA, Cookies und Wiederaufnahme aus gCloud portieren. Sitzungen unter einem eigenen Keystore-Alias im app-privaten Speicher ablegen.
+3. Demo und HTTP-Adapter hinter dieselbe Fotoschnittstelle setzen. Die private Mediathek seitenweise abfragen, in der UI über stabile Asset-IDs zusammenführen und Miniatur, Detail und Original getrennt laden.
+4. Compose-Raster, Detail, zweisprachige Anmeldung und Feedback anbinden. Original per Android-Dateidialog exportieren. Übertragung zunächst in einer privaten temporären Datei abschließen und bei Fehler oder Abbruch aufräumen.
+5. HTTP-Verträge lokal prüfen und den Debug-Build mit synthetischen Bildern im Emulator und auf dem erreichbaren Pixel 10a abnehmen.
+
+## Quellen und Annahmen
+
+- PhotoKit ist Apples Framework für Apple-Plattformen. CloudKit JS arbeitet mit den Containern der jeweiligen App. Der Prototyp folgt dem von PyiCloud beschriebenen privaten Fotos-Webdienst. [PhotoKit](https://developer.apple.com/documentation/photos) · [CloudKit JS](https://developer.apple.com/documentation/cloudkitjs) · [PyiCloud Photos](https://pyicloud.readthedocs.io/en/latest/services/photos/)
+- Der PyiCloud-Quellstand `09c5e479` ermittelt `ckdatabasews` und verwendet den privaten Fotos-Container in `PrimarySync`. Die erste Implementierung verwendet den nach Aufnahmedatum geordneten Index ohne ausgeblendete oder gelöschte Fotos, vorwärts ab Rang null. Antwortpaare aus CPLAsset und CPLMaster liefern Asset-ID und Renditionen. Rangfortschritt, Ressourcenfelder, CDN-Hosts und Antwortfehler sind Protokollannahmen bis zur Live-Abnahme. [PyiCloud Fotos-Quellcode](https://github.com/timlaing/pyicloud/blob/09c5e4790469d8b0230dd0ec57b98e4b28892baa/pyicloud/services/photos/service.py)
+- Für erweiterten Datenschutz prüft PyiCloud den Webzugriff über `requestWebAccessState`, fordert bei Bedarf Gerätefreigabe an und verwendet `requestPCS` für `photos`. gPhoto macht die Freigabe zur expliziten Benutzeraktion. Der Server meldet, ob erneut auf dem vertrauenswürdigen Gerät bestätigt werden muss. Die Live-Freigabe und das Zeitverhalten bleiben zu prüfen. [PyiCloud Authentifizierung](https://github.com/timlaing/pyicloud/blob/09c5e4790469d8b0230dd0ec57b98e4b28892baa/pyicloud/base.py) · [Apple zum iCloud-Webzugriff](https://support.apple.com/de-de/102630)
+- gCloud (Commit `8c18c88`, MIT) liefert die Authentifizierungs- und Keystore-Bausteine. Diagnose und Export folgen den dortigen Prinzipien für feste Fehlerdaten und temporäre Dateien. Die Apple-Anmeldung verwendet SRP sowie Geräte- und SMS-Code. Logout löscht die lokale Sitzung.
