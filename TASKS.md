@@ -9,15 +9,30 @@ Stand 8. Dezember 2026.
 - [x] Private Mediathek mit mehreren Seiten, wiederholten Asset-IDs, separaten Renditionen, Video-Kennzeichnung, verweigertem Zugriff, ADP-Freigabe und abgelaufener Sitzung per HTTP-Mock prüfen.
 - [x] Streaming-Abbruch und Verbindungsabbruch räumen die temporäre Datei auf. Ein fehlgeschlagener Schreibvorgang beim Zielanbieter entfernt im Test das begonnene Dokument.
 - [x] Debug-APK bauen, Signatur und 16-KB-ZIP-Ausrichtung verifizieren. Anleitung und Einschränkungen dokumentieren.
-- [ ] Demo auf physischem Pixel 10a abnehmen. ADB zeigte bei der Abnahme ausschließlich den Emulator.
-- [ ] Apple-Live-Abnahme mit separat freigegebenen Testkonten und synthetischen Fotos. Geräte- und SMS-Code, App-Neustart, Abmeldung, Standard- und ADP-Konto, verweigerte und erteilte Freigabe, mehrere Seiten und Bytevergleich des Originals bestätigen.
+- [x] Android-Keystore mit synthetischer Sitzung prüfen. Verschlüsselung, Wiederlesen, manipulierten Ciphertext, getrennte Slots und Schlüsselentzug bei Abmeldung abdecken.
+- [x] Demo auf Android automatisiert prüfen. Zwei Seiten, unterschiedliche JPEG-Renditionen und bytegenauen Export mit leerer Staging-Ablage abdecken.
+- [ ] Pixel 10a per ADB anschließen und die Demo abnehmen.
+- [ ] Apple-Live-Abnahme mit separat freigegebenen Testkonten und synthetischen Fotos durchführen.
 
 ## Korrektur in 0.1.1
 
 Der Fotos-Client wertet den expliziten Status für den Webzugriff getrennt von der Gerätefreigabe aus. Ein aktivierter Webzugriff ohne ADP-Anforderung lässt die Fotos-Abfrage auch bei einem PCS-Hinweis in der Dienstbeschreibung zu. Drei zusätzliche HTTP-Mocks prüfen diesen Fall, ausdrücklich deaktivierten Webzugriff und eine fehlende Gerätebenachrichtigung.
+
+Der Nutzer meldete nach dem Update, dass der Zugriff funktioniert. Details zu Kontotyp, Neustart, Umfang der Mediathek und Export liegen für die formale Abnahme noch offen.
 
 ## Lokale Prüfnachweise
 
 - `./gradlew :client:test :app:lintDebug :app:assembleDebug` erfolgreich. Zehn HTTP- und Exporttests sowie drei SRP-Tests bestanden. Lint meldete keine Fehler.
 - Frischer ARM64-Emulator `gPhotoQA` mit Android 36 und 16-KB-Seitengröße. Demo auf Englisch und Deutsch geöffnet, zweite Seite geladen, Detailbild geprüft und `gPhoto-10.jpg` in einen eigenen Ordner unter Dokumente exportiert. Beide JPEGs waren bytegleich, hatten 1.800 × 1.440 Pixel und hinterließen keine temporäre Datei.
 - `apksigner verify` und `zipalign -c -P 16 4` für die lokal installierbare APK erfolgreich. Paketdatei unter `app/build/outputs/apk/debug/app-debug.apk`.
+- Vier Instrumentierungstests auf dem separaten Android-36-ARM64-Emulator `gPhotoAcceptance` mit 16-KB-Seitengröße bestanden. Die Tests verwendeten getrennte Slots mit synthetischen Sitzungsdaten. Bei deaktiviertem WLAN und Mobilfunk bestand auch der Demo-Ablauf mit Android-Ordnerauswahl und bytegleichem JPEG-Export.
+
+## Noch ausstehende Abnahme
+
+| Prüfung | Voraussetzung | Abnahmekriterien |
+|---|---|---|
+| Pixel 10a | Das Gerät ist per ADB verbunden und autorisiert. | Debug-APK installieren, Demo starten, zweite Seite öffnen und ein JPEG über die Android-Ordnerauswahl exportieren. |
+| Standardkonto | Separat für gPhoto freigegebenes Apple-Testkonto mit ausschließlich synthetischen Fotos und genug Einträgen für zwei Seiten. | Geräte- und SMS-Code, Wiederaufnahme nach Prozessneustart und Abmeldung prüfen. Beide Fotoseiten, Vorschau und Originalexport mit Prüfsumme bestätigen. |
+| Erweiterter Datenschutz | Separat für gPhoto freigegebenes Testkonto mit erweitertem Datenschutz und vertrauenswürdigem Apple-Gerät. | Verweigerten und genehmigten Webzugriff getrennt prüfen. Nach Apple-Bestätigung die Mediathek öffnen und ein synthetisches Original exportieren. |
+
+ADB zeigte nur Emulatoren. Ein separates Apple-Testkonto steht aktuell nicht zur Verfügung.

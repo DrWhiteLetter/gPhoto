@@ -16,6 +16,10 @@ Der erste Build erzeugt einen lokalen Debug-Schlüssel in `.local/`. Die App-ID 
 
 Wähle **Demo öffnen**, tippe im Raster auf ein Foto und dann auf **Original speichern**. Wähle im Android-Dateidialog einen Ordner, etwa einen Unterordner in **Dokumente**.
 
+## Android-Tests
+
+Mit einem verbundenen Emulator oder Android-Gerät führt `./gradlew :app:connectedDebugAndroidTest` die Tests für Android Keystore, Demo-Renditionen und den bytegenauen Export aus. Die Tests verwenden ausschließlich lokale Testdaten.
+
 ## Stand des Apple-Zugriffs
 
 Apple-Anmeldung mit SRP und 2FA, Wiederaufnahme der verschlüsselten Sitzung, Fotos-Dienstfreigabe und lesender Zugriff sind mit lokalen HTTP-Mocks geprüft. Der undokumentierte Apple-Fotos-Webdienst bleibt bis zur Live-Abnahme experimentell. Bei erweitertem Datenschutz kann Apple eine Bestätigung auf einem vertrauenswürdigen Gerät für den vorübergehenden Zugriff verlangen. Die Abmeldung löscht die lokale Sitzung. [Apple zum iCloud-Webzugriff](https://support.apple.com/de-de/102630)
