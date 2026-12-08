@@ -3,7 +3,6 @@ package com.gphoto
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -19,8 +18,10 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -47,8 +48,6 @@ import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val photos by viewModels<PhotoViewModel>()
@@ -72,6 +71,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PhotoApp(model: PhotoViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
+    val gridState = key(state.screen) { rememberLazyGridState() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), model::saveTo)
     val back: (() -> Unit)? = when {
         state.selected != null -> if (state.busy == Action.Export) model::cancelExport else ({ model.select(null) })
@@ -112,9 +112,9 @@ private fun PhotoApp(model: PhotoViewModel) {
                 Screen.Demo, Screen.Cloud -> {
                     val photo = state.selected
                     if (photo == null) {
-                        Gallery(state, model)
+                        Gallery(state, model, gridState)
                     } else {
-                        Details(state, model.library, photo, onExport = {
+                        Details(state, model.library, model.previews, photo, onExport = {
                             model.beginExport(photo)
                             picker.launch(null)
                         }, onCancel = model::cancelExport)
@@ -217,9 +217,10 @@ private fun Verify(state: PhotoState, model: PhotoViewModel) {
 }
 
 @Composable
-private fun Gallery(state: PhotoState, model: PhotoViewModel) {
+private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGridState) {
     val photos = state.page.photos
     LazyVerticalGrid(
+        state = gridState,
         columns = GridCells.Adaptive(116.dp), contentPadding = PaddingValues(16.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -249,7 +250,7 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel) {
                 if (photo.isVideo) {
                     Text(stringResource(R.string.video), color = MaterialTheme.colorScheme.primary)
                 } else {
-                    Preview(model.library, photo, PreviewSize.Thumbnail)
+                    Preview(model.previews, model.library, photo, PreviewSize.Thumbnail)
                 }
             }
         }
@@ -270,7 +271,9 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel) {
 }
 
 @Composable
-private fun Details(state: PhotoState, library: PhotoLibrary, photo: Photo, onExport: () -> Unit, onCancel: () -> Unit) {
+private fun Details(
+    state: PhotoState, library: PhotoLibrary, previews: PreviewCache, photo: Photo, onExport: () -> Unit, onCancel: () -> Unit,
+) {
     val filename = photo.filename ?: stringResource(R.string.unnamed_photo)
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
@@ -283,7 +286,7 @@ private fun Details(state: PhotoState, library: PhotoLibrary, photo: Photo, onEx
                 contentAlignment = Alignment.Center,
             ) {
                 if (photo.isVideo) Text(stringResource(R.string.video_detail))
-                else Preview(library, photo, PreviewSize.Detail)
+                else Preview(previews, library, photo, PreviewSize.Detail)
             }
             Text(filename, style = MaterialTheme.typography.headlineSmall)
             if (!photo.isVideo) {
@@ -304,15 +307,15 @@ private fun Details(state: PhotoState, library: PhotoLibrary, photo: Photo, onEx
 private data class PreviewResult(val image: Bitmap? = null, val failure: Feedback? = null, val loaded: Boolean = false)
 
 @Composable
-private fun Preview(library: PhotoLibrary, photo: Photo, size: PreviewSize) {
-    val result by produceState(PreviewResult(), library, photo, size) {
-        value = PreviewResult()
-        value = try {
-            val bytes = library.preview(photo, size)
-            val bitmap = bytes?.let {
-                withContext(Dispatchers.Default) { decodePreview(it, if (size == PreviewSize.Thumbnail) 480 else 1600) }
-            }
-            PreviewResult(bitmap, loaded = true)
+private fun Preview(previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize) {
+    var result by remember(previews, library, photo, size) {
+        val cached = previews.cached(library, photo, size)
+        mutableStateOf(PreviewResult(cached, loaded = cached != null))
+    }
+    LaunchedEffect(previews, library, photo, size) {
+        if (result.loaded) return@LaunchedEffect
+        result = try {
+            PreviewResult(previews.load(library, photo, size), loaded = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -329,16 +332,6 @@ private fun Preview(library: PhotoLibrary, photo: Photo, size: PreviewSize) {
         result.failure != null && size == PreviewSize.Detail -> FeedbackCard(requireNotNull(result.failure))
         result.loaded -> Text(stringResource(R.string.no_preview), Modifier.padding(8.dp), style = MaterialTheme.typography.labelMedium)
     }
-}
-
-private fun decodePreview(bytes: ByteArray, limit: Int): Bitmap? {
-    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    var sample = 1
-    while (maxOf(options.outWidth, options.outHeight) / sample > limit) sample *= 2
-    options.inSampleSize = sample
-    options.inJustDecodeBounds = false
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
 }
 
 @Composable

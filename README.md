@@ -16,6 +16,8 @@ Der erste Build erzeugt einen lokalen Debug-Schlüssel in `.local/`. Die App-ID 
 
 Wähle **Demo öffnen**, tippe im Raster auf ein Foto und dann auf **Original speichern**. Wähle im Android-Dateidialog einen Ordner, etwa einen Unterordner in **Dokumente**.
 
+Miniaturen und Detailbilder werden in einem bis zu 32 MiB großen Arbeitsspeicher-Cache wiederverwendet. Eine Abmeldung oder eine Aktualisierung der Mediathek leert den Cache.
+
 ## Android-Tests
 
 Mit einem verbundenen Emulator oder Android-Gerät führt `./gradlew :app:connectedDebugAndroidTest` die Tests für Android Keystore, Demo-Renditionen und den bytegenauen Export aus. Die Tests verwenden ausschließlich lokale Testdaten.

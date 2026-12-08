@@ -27,6 +27,10 @@ Der Nutzer meldete nach dem Update, dass der Zugriff funktioniert. Details zu Ko
 - `apksigner verify` und `zipalign -c -P 16 4` für die lokal installierbare APK erfolgreich. Paketdatei unter `app/build/outputs/apk/debug/app-debug.apk`.
 - Vier Instrumentierungstests auf dem separaten Android-36-ARM64-Emulator `gPhotoAcceptance` mit 16-KB-Seitengröße bestanden. Die Tests verwendeten getrennte Slots mit synthetischen Sitzungsdaten. Bei deaktiviertem WLAN und Mobilfunk bestand auch der Demo-Ablauf mit Android-Ordnerauswahl und bytegleichem JPEG-Export.
 
+## Vorschau-Cache in 0.1.3
+
+Drei weitere Android-Tests prüfen die Wiederverwendung je Vorschaugröße, die Verdrängung bei erreichtem Speicherlimit und das Verwerfen einer laufenden Anfrage beim Leeren des Caches. Im Emulator blieb das Raster nach dem Öffnen und Schließen der Detailansicht an derselben Scrollposition. Anschließend ließ sich zum ersten Bild zurückscrollen.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

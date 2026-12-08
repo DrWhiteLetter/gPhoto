@@ -69,6 +69,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     private val exporter = PhotoExporter(File(application.cacheDir, "photo-export"))
     private val mutable = MutableStateFlow(PhotoState())
     val state = mutable.asStateFlow()
+    val previews = PreviewCache()
     val library: PhotoLibrary get() = if (mutable.value.screen == Screen.Demo) demo else cloud
     private var operation: Job? = null
 
@@ -101,7 +102,10 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun leaveDemo() {
-        if (state.value.busy == null) mutable.value = PhotoState()
+        if (state.value.busy == null) {
+            previews.clear()
+            mutable.value = PhotoState()
+        }
     }
 
     fun login(username: String, password: CharArray) {
@@ -154,6 +158,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun refresh() = work(Action.Library) {
+        previews.clear()
         mutable.value = state.value.copy(page = LibraryPage(), selected = null)
         loadPage()
     }
@@ -165,6 +170,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
 
     fun signOut() = work(Action.SignOut) {
         withContext(Dispatchers.IO) { account.logout() }
+        previews.clear()
         mutable.value = PhotoState()
     }
 
@@ -218,6 +224,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
             } catch (failure: Exception) {
                 val feedback = Feedback(state.value.busy ?: action, failure)
                 mutable.value = if (feedback.reason == FailureReason.Reauthenticate && state.value.screen == Screen.Cloud) {
+                    previews.clear()
                     PhotoState(feedback = feedback)
                 } else {
                     state.value.copy(feedback = feedback)
