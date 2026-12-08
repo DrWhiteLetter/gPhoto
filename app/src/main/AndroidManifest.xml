@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:allowBackup="false" android:label="@string/app_name"
-        android:icon="@drawable/ic_gphoto" android:localeConfig="@xml/locales"
+        android:icon="@mipmap/gphoto_launcher" android:roundIcon="@mipmap/gphoto_launcher" android:localeConfig="@xml/locales"
         android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
