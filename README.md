@@ -1,0 +1,23 @@
+# gPhoto
+
+gPhoto ist eine eigenständige Android-App für iCloud-Fotos und eine lokale Demo. Im Raster lassen sich Fotos seitenweise öffnen und ihre Originale in einen gewählten Android-Ordner speichern. Videos sind als solche gekennzeichnet. Die App verwendet Kotlin, Jetpack Compose und die Android-Sprachauswahl für Deutsch und Englisch.
+
+## Bauen und starten
+
+Vorausgesetzt sind JDK 17 und ein Android SDK mit Plattform 36 und Build Tools 35.0.0 oder neuer. Setze `JAVA_HOME` auf das JDK und `ANDROID_HOME` auf das SDK. Alternativ kann `local.properties` einen lokalen `sdk.dir` enthalten.
+
+```sh
+./gradlew :client:test :app:lintDebug :app:assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n com.gphoto/.MainActivity
+```
+
+Der erste Build erzeugt einen lokalen Debug-Schlüssel in `.local/`. Die App-ID lautet `com.gphoto`. APK und Schlüssel liegen in von Git ignorierten Verzeichnissen.
+
+Wähle **Demo öffnen**, tippe im Raster auf ein Foto und dann auf **Original speichern**. Wähle im Android-Dateidialog einen Ordner, etwa einen Unterordner in **Dokumente**.
+
+## Stand des Apple-Zugriffs
+
+Apple-Anmeldung mit SRP und 2FA, Wiederaufnahme der verschlüsselten Sitzung, Fotos-Dienstfreigabe und lesender Zugriff sind mit lokalen HTTP-Mocks geprüft. Der undokumentierte Apple-Fotos-Webdienst bleibt bis zur Live-Abnahme experimentell. Bei erweitertem Datenschutz kann Apple eine Bestätigung auf einem vertrauenswürdigen Gerät für den vorübergehenden Zugriff verlangen. Die Abmeldung löscht die lokale Sitzung. [Apple zum iCloud-Webzugriff](https://support.apple.com/de-de/102630)
+
+[Umsetzungsplan und Quellen](IMPLEMENTATION_PLAN.md) · [Prüfstatus](TASKS.md) · [Lizenzhinweise](licenses/)

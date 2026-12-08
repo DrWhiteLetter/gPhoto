@@ -1,0 +1,313 @@
+package com.gphoto.core
+
+import com.google.gson.JsonParser
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+import kotlin.test.*
+import kotlinx.coroutines.*
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+
+class AppleProtocolTest {
+    @Test
+    fun `SMS sign in persists cookies and restarts then signs out`() = runBlocking {
+        MockWebServer().use { server ->
+            val store = MemoryStore()
+            val account = server.client(store)
+            server.challenge("""{"phoneNumberVerification":{"noTrustedDevices":true,"trustedPhoneNumber":{"id":7,"obfuscatedNumber":"••42"}}}""")
+            server.enqueue(MockResponse().setResponseCode(204))
+            server.enqueue(MockResponse().setResponseCode(409).setHeader("X-Apple-Session-Token", "synthetic-token"))
+            server.enqueue(MockResponse().setResponseCode(204).setHeader("X-Apple-TwoSV-Trust-Token", "synthetic-trust"))
+            server.enqueue(server.account().setHeader("Set-Cookie", "session=mock-value; Path=/"))
+            val password = "test-password".toCharArray()
+            val challenge = assertNotNull(account.login(TEST_ACCOUNT, password))
+            assertTrue(password.all { it == '\u0000' })
+            assertFalse(challenge.supportsDevice)
+            assertEquals(listOf(TrustedPhone("7", "••42")), challenge.phones)
+            account.requestCode("7")
+            val code = "123456".toCharArray()
+            account.verifyCode(code)
+            assertTrue(code.all { it == '\u0000' })
+            val requests = List(9) { server.recorded() }
+            assertEquals(listOf(
+                "/auth/authorize/signin", "/auth/federate", "/auth/signin/init", "/auth/signin/complete",
+                "/auth", "/auth/verify/phone", "/auth/verify/phone/securitycode", "/auth/2sv/trust", "/setup/accountLogin",
+            ), requests.map { it.requestUrl?.encodedPath })
+            assertEquals("mock-auth-state", requests[2].getHeader("scnt"))
+            val proof = requests[3].body.readUtf8()
+            assertTrue(proof.contains("\"m1\""))
+            assertFalse(proof.contains("test-password"))
+            assertTrue(requests[5].body.readUtf8().contains("\"id\":7"))
+            assertTrue(requests[8].body.readUtf8().contains("synthetic-trust"))
+            assertFalse(store.blob.orEmpty().contains("synthetic-token"))
+            assertFalse(store.blob.orEmpty().contains("123456"))
+
+            val restarted = server.client(store)
+            server.enqueue(server.account())
+            assertEquals(SessionState.Restored, restarted.restore())
+            assertEquals("session=mock-value", server.recorded().getHeader("Cookie"))
+            restarted.logout()
+            assertEquals(SessionState.SignedOut, server.client(store).restore())
+            assertNull(store.blob)
+        }
+    }
+
+    @Test
+    fun `trusted device code rejection has a safe diagnostic and permits retry`() = runBlocking {
+        MockWebServer().use { server ->
+            val account = server.client()
+            server.challenge("""{"noTrustedDevices":false}""")
+            server.enqueue(MockResponse().setResponseCode(204))
+            assertTrue(assertNotNull(account.login(TEST_ACCOUNT, "synthetic".toCharArray())).supportsDevice)
+            account.requestCode()
+            server.enqueue(MockResponse().setResponseCode(400)
+                .setBody("""{"serviceErrors":[{"code":"-21669","message":"secret synthetic filename.png https://local.invalid"}]}"""))
+            val rejected = assertFailsWith<AppleFailure> { account.verifyCode("123456".toCharArray()) }
+            assertEquals(FailureReason.InvalidCode, rejected.reason)
+            assertEquals(ApplePhase.Verification, rejected.phase)
+            assertEquals(400, rejected.httpStatus)
+            assertEquals("InvalidCode", rejected.message)
+            server.finishLogin()
+            account.verifyCode("123457".toCharArray())
+            assertEquals(SessionState.Restored, account.restore())
+            val requests = List(10) { server.recorded() }
+            assertEquals(listOf("PUT", "POST", "POST"), requests.subList(5, 8).map { it.method })
+            assertTrue(requests.subList(5, 8).all { it.path == "/auth/verify/trusteddevice/securitycode" })
+        }
+    }
+
+    @Test
+    fun `private pages advance by raw asset count and select separate renditions`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(server.records("alpha", "beta"))
+            server.enqueue(server.records("beta", "gamma", video = "gamma"))
+            server.enqueue(json("""{"records":[]}"""))
+            val first = library.page(0)
+            val second = library.page(assertNotNull(first.nextCursor))
+            val third = library.page(assertNotNull(second.nextCursor))
+            val merged = LibraryPage().append(first).append(second).append(third)
+            assertEquals(listOf("alpha", "beta", "gamma"), merged.photos.map(Photo::id))
+            assertTrue(merged.photos.last().isVideo)
+            assertNull(merged.nextCursor)
+            assertEquals("/setup/requestWebAccessState", server.recorded().requestUrl?.encodedPath)
+            for (rank in listOf(0, 2, 4)) {
+                val query = server.recorded()
+                assertEquals("/photos/database/1/com.apple.photos.cloud/production/private/records/query", query.requestUrl?.encodedPath)
+                assertEquals("123", query.requestUrl?.queryParameter("dsid"))
+                assertEquals("https://www.icloud.com", query.getHeader("Origin"))
+                val request = JsonParser.parseString(query.body.readUtf8()).asJsonObject
+                assertEquals("PrimarySync", request["zoneID"].asJsonObject["zoneName"].asString)
+                val filters = request["query"].asJsonObject["filterBy"].asJsonArray
+                assertEquals(rank, filters[1].asJsonObject["fieldValue"].asJsonObject["value"].asInt)
+            }
+
+            val photo = merged.photos.first()
+            assertEquals("sample.jpg", photo.filename)
+            server.enqueue(MockResponse().setBody("thumb"))
+            assertContentEquals("thumb".encodeToByteArray(), library.preview(photo, PreviewSize.Thumbnail))
+            server.enqueue(MockResponse().setBody("detail"))
+            assertContentEquals("detail".encodeToByteArray(), library.preview(photo, PreviewSize.Detail))
+            server.enqueue(MockResponse().setBody("original"))
+            val bytes = ByteArrayOutputStream()
+            library.download(photo, bytes)
+            assertEquals("original", bytes.toString())
+            listOf("/alpha/thumb", "/alpha/detail", "/alpha/original").forEach { path ->
+                val request = server.recorded()
+                assertEquals(path, request.path)
+                assertNull(request.getHeader("Cookie"))
+            }
+        }
+    }
+
+    @Test
+    fun `ADP prompts only on user action and requires Apple approval before querying photos`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val pending = """{"isICDRSDisabled":true,"isDeviceConsentedForPCS":false}"""
+            val approved = """{"isICDRSDisabled":true,"isDeviceConsentedForPCS":true}"""
+            server.enqueue(json(pending))
+            assertEquals(FailureReason.ApprovalRequired, assertFailsWith<AppleFailure> { library.page(0) }.reason)
+            assertEquals("/setup/requestWebAccessState", server.recorded().requestUrl?.encodedPath)
+            assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+            server.enqueue(json(pending))
+            server.enqueue(json("""{"isDeviceConsentNotificationSent":true}"""))
+            assertEquals(FailureReason.ApprovalRequired, assertFailsWith<AppleFailure> { library.requestPhotoAccess() }.reason)
+            assertEquals("/setup/requestWebAccessState", server.recorded().requestUrl?.encodedPath)
+            assertEquals("/setup/enableDeviceConsentForPCS", server.recorded().requestUrl?.encodedPath)
+            server.enqueue(json(approved))
+            server.enqueue(json("""{"status":"success"}"""))
+            library.requestPhotoAccess()
+            assertEquals("/setup/requestWebAccessState", server.recorded().requestUrl?.encodedPath)
+            val pcs = server.recorded()
+            assertEquals("/setup/requestPCS", pcs.requestUrl?.encodedPath)
+            assertEquals("""{"appName":"photos","derivedFromUserAction":true}""", pcs.body.readUtf8())
+            server.enqueue(server.records("approved"))
+            assertEquals("approved", library.page(0).photos.single().id)
+        }
+    }
+
+    @Test
+    fun `missing service, HTTP denial, service error and expired cookies have distinct outcomes`() = runBlocking {
+        MockWebServer().use { server ->
+            val missing = server.restoredLibrary(service = false)
+            assertEquals(FailureReason.PhotoAccessDenied, assertFailsWith<AppleFailure> { missing.page(0) }.reason)
+            assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+            val store = MemoryStore()
+            val library = server.restoredLibrary(store)
+            server.enqueue(json("{}"))
+            server.enqueue(MockResponse().setResponseCode(403).setBody("secret URL and filename"))
+            val denied = assertFailsWith<AppleFailure> { library.page(0) }
+            assertEquals(FailureReason.PhotoAccessDenied, denied.reason)
+            assertEquals(403, denied.httpStatus)
+            assertEquals("PhotoAccessDenied", denied.message)
+            server.enqueue(MockResponse().setResponseCode(503))
+            assertEquals(FailureReason.ServiceUnavailable, assertFailsWith<AppleFailure> { library.page(0) }.reason)
+            server.enqueue(MockResponse().setResponseCode(421))
+            assertEquals(FailureReason.Reauthenticate, assertFailsWith<AppleFailure> { library.page(0) }.reason)
+            assertEquals(SessionState.ReauthenticationRequired, server.client(store).restore())
+        }
+    }
+
+    @Test
+    fun `a failed or cancelled HTTP transfer discards staging before creating a document`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("alpha", bytes = 262144))
+            val photo = library.page(0).photos.single()
+            repeat(2) { server.recorded() }
+            val staging = Files.createTempDirectory("gphoto-abort").toFile()
+            try {
+                val exporter = PhotoExporter(staging)
+                server.enqueue(MockResponse().setBody("x".repeat(262144))
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
+                assertFailsWith<AppleFailure> { exporter.export(library, photo) { error("Opened export target early") } }
+                assertEquals("/alpha/original", server.recorded().path)
+                assertTrue(staging.listFiles().orEmpty().isEmpty())
+
+                server.enqueue(MockResponse().setBody("x".repeat(262144)).throttleBody(1024, 600, TimeUnit.MILLISECONDS))
+                val job = launch { exporter.export(library, photo) { error("Opened export target early") } }
+                assertEquals("/alpha/original", withContext(Dispatchers.IO) { server.recorded() }.path)
+                withTimeout(5_000) {
+                    while (staging.listFiles().orEmpty().none { it.length() > 0 }) delay(10)
+                }
+                job.cancelAndJoin()
+                assertTrue(job.isCancelled)
+                assertTrue(staging.listFiles().orEmpty().isEmpty())
+            } finally {
+                staging.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun `failed provider write removes the published partial document and verified export keeps it`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("alpha"))
+            val photo = library.page(0).photos.single()
+            val root = Files.createTempDirectory("gphoto-target").toFile()
+            try {
+                val staging = File(root, "staging")
+                val destination = File(root, "destination.jpg")
+                val exporter = PhotoExporter(staging)
+                server.enqueue(MockResponse().setBody("original"))
+                assertFailsWith<IOException> {
+                    exporter.export(library, photo) {
+                        object : ExportTarget {
+                            override fun open(): OutputStream = object : OutputStream() {
+                                override fun write(value: Int) {
+                                    destination.writeBytes(byteArrayOf(value.toByte()))
+                                    throw IOException("fixture")
+                                }
+                            }
+                            override fun remove() { assertTrue(destination.delete()) }
+                        }
+                    }
+                }
+                assertFalse(destination.exists())
+                assertTrue(staging.listFiles().orEmpty().isEmpty())
+                server.enqueue(MockResponse().setBody("original"))
+                exporter.export(library, photo) {
+                    object : ExportTarget {
+                        override fun open() = destination.outputStream()
+                        override fun remove() { fail("Unexpected rollback") }
+                    }
+                }
+                assertEquals("original", destination.readText())
+            } finally {
+                root.deleteRecursively()
+            }
+        }
+    }
+
+    private fun MockWebServer.client(store: MemoryStore = MemoryStore()) =
+        AppleClient(store, AppleClient.Endpoints(url("/auth"), url("/setup"), true),
+            OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build())
+
+    private suspend fun MockWebServer.restoredLibrary(store: MemoryStore = MemoryStore(), service: Boolean = true): ApplePhotoLibrary {
+        val client = client(store)
+        store.blob = """{"version":1,"clientId":"mock","cookies":[]}"""
+        enqueue(account(service))
+        assertEquals(SessionState.Restored, client.restore())
+        recorded()
+        return ApplePhotoLibrary(client)
+    }
+
+    private fun MockWebServer.account(service: Boolean = true): MockResponse {
+        val services = if (service) """"ckdatabasews":{"url":"${url("/photos")}"}""" else ""
+        return json("""{"dsInfo":{"dsid":"123"},"webservices":{$services}}""")
+    }
+
+    private fun MockWebServer.challenge(state: String) {
+        enqueue(MockResponse().setHeader("scnt", "mock-auth-state"))
+        enqueue(MockResponse())
+        enqueue(json("""{"iteration":100,"salt":"dGVzdA==","protocol":"s2k","b":"Ag==","c":"mock"}"""))
+        enqueue(MockResponse().setResponseCode(409))
+        enqueue(json(state))
+    }
+
+    private fun MockWebServer.finishLogin() {
+        enqueue(MockResponse().setResponseCode(204).setHeader("X-Apple-Session-Token", "fixture-token"))
+        enqueue(MockResponse().setResponseCode(204))
+        enqueue(account())
+    }
+
+    private fun MockWebServer.records(vararg ids: String, video: String? = null, bytes: Int = 8): MockResponse {
+        val entries = ids.joinToString(",") { id ->
+            val type = if (id == video) "public.mpeg-4" else "public.jpeg"
+            """
+            {"recordType":"CPLAsset","recordName":"$id","fields":{"masterRef":{"value":{"recordName":"m-$id"}}}},
+            {"recordType":"CPLMaster","recordName":"m-$id","fields":{
+                "filenameEnc":{"value":"c2FtcGxlLmpwZw=="},"resOriginalFileType":{"value":"$type"},
+                "resJPEGThumbRes":{"value":{"downloadURL":"${url("/$id/thumb")}"}},
+                "resJPEGMedRes":{"value":{"downloadURL":"${url("/$id/detail")}"}},
+                "resOriginalRes":{"value":{"downloadURL":"${url("/$id/original")}","size":$bytes}}
+            }}""".trimIndent()
+        }
+        return json("""{"records":[$entries]}""")
+    }
+
+    private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
+    private fun MockWebServer.recorded() = requireNotNull(takeRequest(2, TimeUnit.SECONDS))
+
+    private class MemoryStore : SessionStore {
+        var blob: String? = null
+        override fun load() = blob
+        override fun save(session: String) { blob = session }
+        override fun clear() { blob = null }
+    }
+
+    private companion object {
+        const val TEST_ACCOUNT = "test@example.invalid"
+    }
+}

@@ -1,10 +1,19 @@
-# gPhoto – Aufgaben
+# gPhoto – Aufgaben und Prüfstand
+
+Stand 8. Dezember 2026.
 
 - [x] Schwesterprojekt und Fotos-Dienst sichten, Eigenständigkeit und Abnahme planen.
-- [ ] Android-Projekt und verschlüsselte Apple-Sitzung mit 2FA und Abmeldung einrichten.
-- [ ] Private Mediathek, Seitenwechsel, Renditionen und erweiterten Datenschutz per HTTP-Mock prüfen.
-- [ ] Deutsch und Englisch für Raster, Detail, Anmeldung und Export bereitstellen.
-- [ ] Demo mit synthetischen Bildern und Export im Android-Emulator prüfen.
-- [ ] Pixel 10a per ADB prüfen, wenn verfügbar.
-- [ ] Debug-APK bauen, Anleitung und ausgeführte Prüfungen dokumentieren.
-- [ ] Live-Abnahme mit separat freigegebenem Testkonto und synthetischen Fotos. Geräte- und SMS-Code, Sitzungswiederaufnahme, Standard- und ADP-Konto, mehrere Seiten und Bytevergleich des Originals prüfen.
+- [x] Kotlin-/Compose-App als `com.gphoto` bauen. Eigene lokale Debug-Signatur und eigener Keystore-geschützter Sitzungsspeicher.
+- [x] Die zweisprachige Demo erzeugt 18 Bilder auf dem Gerät. Raster mit zwei Seiten, Detailvorschau und Export über Androids Ordnerauswahl sind abgenommen.
+- [x] Apple-Anmeldung, Geräte- und SMS-Code, abgelehnter Code, Wiederaufnahme und Abmeldung mit MockWebServer prüfen.
+- [x] Private Mediathek mit mehreren Seiten, wiederholten Asset-IDs, separaten Renditionen, Video-Kennzeichnung, verweigertem Zugriff, ADP-Freigabe und abgelaufener Sitzung per HTTP-Mock prüfen.
+- [x] Streaming-Abbruch und Verbindungsabbruch räumen die temporäre Datei auf. Ein fehlgeschlagener Schreibvorgang beim Zielanbieter entfernt im Test das begonnene Dokument.
+- [x] Debug-APK bauen, Signatur und 16-KB-ZIP-Ausrichtung verifizieren. Anleitung und Einschränkungen dokumentieren.
+- [ ] Demo auf physischem Pixel 10a abnehmen. ADB zeigte bei der Abnahme ausschließlich den Emulator.
+- [ ] Apple-Live-Abnahme mit separat freigegebenen Testkonten und synthetischen Fotos. Geräte- und SMS-Code, App-Neustart, Abmeldung, Standard- und ADP-Konto, verweigerte und erteilte Freigabe, mehrere Seiten und Bytevergleich des Originals bestätigen.
+
+## Lokale Prüfnachweise
+
+- `./gradlew :client:test :app:lintDebug :app:assembleDebug` erfolgreich. Sieben HTTP- und Exporttests sowie drei SRP-Tests bestanden. Lint meldete keine Fehler.
+- Frischer ARM64-Emulator `gPhotoQA` mit Android 36 und 16-KB-Seitengröße. Demo auf Englisch und Deutsch geöffnet, zweite Seite geladen, Detailbild geprüft und `gPhoto-10.jpg` in einen eigenen Ordner unter Dokumente exportiert. Beide JPEGs waren bytegleich, hatten 1.800 × 1.440 Pixel und hinterließen keine temporäre Datei.
+- `apksigner verify` und `zipalign -c -P 16 4` für die lokal installierbare APK erfolgreich. Paketdatei unter `app/build/outputs/apk/debug/app-debug.apk`.

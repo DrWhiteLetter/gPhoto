@@ -1,0 +1,87 @@
+package com.gphoto
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Shader
+import com.gphoto.core.Photo
+import com.gphoto.core.PhotoLibrary
+import com.gphoto.core.PhotoPage
+import com.gphoto.core.PreviewSize
+import java.io.ByteArrayOutputStream
+import java.io.OutputStream
+import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Seeded landscape illustrations. All renditions are generated locally from the same seed. */
+internal class DemoLibrary : PhotoLibrary {
+    private val photos = (1..18).map { number ->
+        Photo("demo-$number", "gPhoto-%02d.jpg".format(java.util.Locale.ROOT, number), "image/jpeg")
+    }
+
+    override suspend fun page(cursor: Long): PhotoPage {
+        val offset = cursor.toInt().coerceIn(0, photos.size)
+        val page = photos.drop(offset).take(9)
+        return PhotoPage(page, (offset + page.size).toLong().takeIf { it < photos.size })
+    }
+
+    override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray = ByteArrayOutputStream().use { output ->
+        render(photo, if (size == PreviewSize.Thumbnail) 360 else 900, output)
+        output.toByteArray()
+    }
+
+    override suspend fun download(photo: Photo, destination: OutputStream) = render(photo, 1800, destination)
+
+    private suspend fun render(photo: Photo, width: Int, output: OutputStream) = withContext(Dispatchers.Default) {
+        val seed = photo.id.substringAfter('-').toInt()
+        val random = Random(seed)
+        val palette = palettes[(seed - 1) % palettes.size]
+        val bitmap = Bitmap.createBitmap(width, width * 4 / 5, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bitmap)
+            canvas.scale(width / 1000f, width / 1000f)
+            val brush = Paint(Paint.ANTI_ALIAS_FLAG)
+            brush.shader = LinearGradient(0f, 0f, 0f, 800f, palette[0], palette[1], Shader.TileMode.CLAMP)
+            canvas.drawRect(0f, 0f, 1000f, 800f, brush)
+            brush.shader = null
+            brush.color = palette[2]
+            canvas.drawCircle(180f + random.nextInt(640), 130f + random.nextInt(210), 55f + random.nextInt(80), brush)
+
+            repeat(4) { layer ->
+                val baseline = 360f + layer * 90f
+                val peaks = Path().apply {
+                    moveTo(0f, 810f)
+                    repeat(13) { point ->
+                        lineTo(point * 84f, baseline + random.nextInt(-120, 115))
+                    }
+                    lineTo(1008f, 810f)
+                    close()
+                }
+                brush.color = palette[3 + layer]
+                canvas.drawPath(peaks, brush)
+            }
+            brush.color = 0x20FFFFFF
+            repeat(90) {
+                val x = random.nextInt(1000).toFloat()
+                val y = random.nextInt(810).toFloat()
+                canvas.drawCircle(x, y, random.nextInt(1, 4).toFloat(), brush)
+            }
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 91, output))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private companion object {
+        val palettes = listOf(
+            intArrayOf(0xFF1F5259.toInt(), 0xFFF9B97C.toInt(), 0xFFFFDEAA.toInt(), 0xFF86A5A2.toInt(), 0xFF4F827B.toInt(), 0xFF34615E.toInt(), 0xFF183D3B.toInt()),
+            intArrayOf(0xFF352A52.toInt(), 0xFFF8A88D.toInt(), 0xFFFFD6AF.toInt(), 0xFF9A799B.toInt(), 0xFF6D5379.toInt(), 0xFF4F385F.toInt(), 0xFF2C274C.toInt()),
+            intArrayOf(0xFF4C6465.toInt(), 0xFFD9C894.toInt(), 0xFFFFE6B9.toInt(), 0xFFA3AC74.toInt(), 0xFF737C51.toInt(), 0xFF516248.toInt(), 0xFF293F34.toInt()),
+            intArrayOf(0xFF355889.toInt(), 0xFFB4E2DC.toInt(), 0xFFE5F6ED.toInt(), 0xFF8DA8C2.toInt(), 0xFF607FAA.toInt(), 0xFF39618C.toInt(), 0xFF274363.toInt()),
+            intArrayOf(0xFF843F48.toInt(), 0xFFF7B77F.toInt(), 0xFFFFE4A2.toInt(), 0xFFC68977.toInt(), 0xFFAA6659.toInt(), 0xFF8A4F48.toInt(), 0xFF5C393A.toInt()),
+        )
+    }
+}
