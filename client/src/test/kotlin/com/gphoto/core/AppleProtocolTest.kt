@@ -128,6 +128,44 @@ class AppleProtocolTest {
     }
 
     @Test
+    fun `enabled web access permits the photo query even when the descriptor advertises PCS`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary(pcsRequired = true)
+            server.enqueue(json("""{"isWebAccessAllowed":true}"""))
+            server.enqueue(server.records("alpha"))
+            assertEquals("alpha", library.page(0).photos.single().id)
+            assertEquals("/setup/requestWebAccessState", server.recorded().requestUrl?.encodedPath)
+            assertTrue(server.recorded().requestUrl?.encodedPath.orEmpty().endsWith("/private/records/query"))
+        }
+    }
+
+    @Test
+    fun `explicitly disabled web access stops both browsing and approval attempts`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val disabled = """{"isWebAccessAllowed":false,"isICDRSDisabled":true,"isDeviceConsentedForPCS":false}"""
+            server.enqueue(json(disabled))
+            assertEquals(FailureReason.WebAccess, assertFailsWith<AppleFailure> { library.page(0) }.reason)
+            server.enqueue(json(disabled))
+            assertEquals(FailureReason.WebAccess, assertFailsWith<AppleFailure> { library.requestPhotoAccess() }.reason)
+            repeat(2) { assertEquals("/setup/requestWebAccessState", server.recorded().requestUrl?.encodedPath) }
+            assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test
+    fun `missing device notification does not report disabled web access`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("""{"isWebAccessAllowed":true,"isICDRSDisabled":true,"isDeviceConsentedForPCS":false}"""))
+            server.enqueue(json("""{"isWebAccessAllowed":true,"isDeviceConsentNotificationSent":false}"""))
+            assertEquals(FailureReason.ApprovalRequired, assertFailsWith<AppleFailure> { library.requestPhotoAccess() }.reason)
+            assertEquals("/setup/requestWebAccessState", server.recorded().requestUrl?.encodedPath)
+            assertEquals("/setup/enableDeviceConsentForPCS", server.recorded().requestUrl?.encodedPath)
+        }
+    }
+
+    @Test
     fun `ADP prompts only on user action and requires Apple approval before querying photos`() = runBlocking {
         MockWebServer().use { server ->
             val library = server.restoredLibrary()
@@ -254,17 +292,19 @@ class AppleProtocolTest {
         AppleClient(store, AppleClient.Endpoints(url("/auth"), url("/setup"), true),
             OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build())
 
-    private suspend fun MockWebServer.restoredLibrary(store: MemoryStore = MemoryStore(), service: Boolean = true): ApplePhotoLibrary {
+    private suspend fun MockWebServer.restoredLibrary(
+        store: MemoryStore = MemoryStore(), service: Boolean = true, pcsRequired: Boolean = false,
+    ): ApplePhotoLibrary {
         val client = client(store)
         store.blob = """{"version":1,"clientId":"mock","cookies":[]}"""
-        enqueue(account(service))
+        enqueue(account(service, pcsRequired))
         assertEquals(SessionState.Restored, client.restore())
         recorded()
         return ApplePhotoLibrary(client)
     }
 
-    private fun MockWebServer.account(service: Boolean = true): MockResponse {
-        val services = if (service) """"ckdatabasews":{"url":"${url("/photos")}"}""" else ""
+    private fun MockWebServer.account(service: Boolean = true, pcsRequired: Boolean = false): MockResponse {
+        val services = if (service) """"ckdatabasews":{"url":"${url("/photos")}","pcsRequired":$pcsRequired}""" else ""
         return json("""{"dsInfo":{"dsid":"123"},"webservices":{$services}}""")
     }
 

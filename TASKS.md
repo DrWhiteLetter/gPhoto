@@ -12,8 +12,12 @@ Stand 8. Dezember 2026.
 - [ ] Demo auf physischem Pixel 10a abnehmen. ADB zeigte bei der Abnahme ausschließlich den Emulator.
 - [ ] Apple-Live-Abnahme mit separat freigegebenen Testkonten und synthetischen Fotos. Geräte- und SMS-Code, App-Neustart, Abmeldung, Standard- und ADP-Konto, verweigerte und erteilte Freigabe, mehrere Seiten und Bytevergleich des Originals bestätigen.
 
+## Korrektur in 0.1.1
+
+Der Fotos-Client wertet den expliziten Status für den Webzugriff getrennt von der Gerätefreigabe aus. Ein aktivierter Webzugriff ohne ADP-Anforderung lässt die Fotos-Abfrage auch bei einem PCS-Hinweis in der Dienstbeschreibung zu. Drei zusätzliche HTTP-Mocks prüfen diesen Fall, ausdrücklich deaktivierten Webzugriff und eine fehlende Gerätebenachrichtigung.
+
 ## Lokale Prüfnachweise
 
-- `./gradlew :client:test :app:lintDebug :app:assembleDebug` erfolgreich. Sieben HTTP- und Exporttests sowie drei SRP-Tests bestanden. Lint meldete keine Fehler.
+- `./gradlew :client:test :app:lintDebug :app:assembleDebug` erfolgreich. Zehn HTTP- und Exporttests sowie drei SRP-Tests bestanden. Lint meldete keine Fehler.
 - Frischer ARM64-Emulator `gPhotoQA` mit Android 36 und 16-KB-Seitengröße. Demo auf Englisch und Deutsch geöffnet, zweite Seite geladen, Detailbild geprüft und `gPhoto-10.jpg` in einen eigenen Ordner unter Dokumente exportiert. Beide JPEGs waren bytegleich, hatten 1.800 × 1.440 Pixel und hinterließen keine temporäre Datei.
 - `apksigner verify` und `zipalign -c -P 16 4` für die lokal installierbare APK erfolgreich. Paketdatei unter `app/build/outputs/apk/debug/app-debug.apk`.

@@ -43,7 +43,7 @@
     <string name="error_code">Apple hat den Code abgelehnt. Prüfe ihn oder fordere einen neuen an.</string>
     <string name="error_reauth">Melde dich erneut an, um iCloud-Fotos zu öffnen.</string>
     <string name="error_web_access">Erlaube in deinen Apple-Einstellungen den Zugriff auf iCloud-Daten im Internet. Prüfe anschließend den Fotozugriff erneut.</string>
-    <string name="error_approval">Apple verlangt eine Freigabe für Fotos. Fordere den Zugriff an, bestätige ihn auf deinem vertrauenswürdigen Gerät und prüfe ihn hier erneut.</string>
+    <string name="error_approval">Apple verlangt eine Freigabe für Fotos. Fordere den Zugriff an und prüfe dein vertrauenswürdiges Gerät auf eine Anfrage. Prüfe den Zugriff hier erneut, sobald du sie bestätigt hast.</string>
     <string name="error_denied">Apple hat den Zugriff auf diese Mediathek verweigert. Prüfe, ob iCloud-Fotos und der Webzugriff für diesen Account aktiviert sind.</string>
     <string name="error_service">Der Apple-Dienst ist vorübergehend nicht verfügbar. Versuche es später erneut.</string>
     <string name="error_response">Der Apple-Dienst hat unerwartet geantwortet. Aktualisiere die Mediathek oder versuche es später erneut.</string>

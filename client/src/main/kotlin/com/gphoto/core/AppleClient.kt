@@ -31,7 +31,7 @@ class AppleClient internal constructor(
 ) : AccountSession {
     constructor(store: SessionStore) : this(store, Endpoints.production, defaultTransport())
 
-    internal class Services(val accountId: String, val photos: HttpUrl?, val clientId: String, val needsPcs: Boolean)
+    internal class Services(val accountId: String, val photos: HttpUrl?, val clientId: String)
     private var photoAuthorized = false
     private class Pending(val challenge: TwoFactorChallenge, var selectedPhone: String? = null, var sent: Boolean = false)
     private class Reply(val status: Int, val headers: Headers, val body: String, val phase: ApplePhase) {
@@ -167,18 +167,16 @@ class AppleClient internal constructor(
 
     internal suspend fun requestPhotoAccess() = withPhotoService { current ->
         val state = webAccessState(current)
-        if (!state.flag("isICDRSDisabled")) {
-            if (current.needsPcs) throw AppleFailure(FailureReason.WebAccess, phase = ApplePhase.Approval)
-        } else {
+        if (state.flag("isICDRSDisabled")) {
             if (!state.flag("isDeviceConsentedForPCS")) {
                 val consent = request(endpoints.setup, "/enableDeviceConsentForPCS", "POST", query = current.parameters())
                     .objectBody()
-                val reason = if (consent.flag("isDeviceConsentNotificationSent")) FailureReason.ApprovalRequired
-                    else FailureReason.WebAccess
-                throw AppleFailure(reason, phase = ApplePhase.Approval)
+                consent.requireWebAccess()
+                throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
             }
             val pcs = request(endpoints.setup, "/requestPCS", "POST",
                 mapOf("appName" to "photos", "derivedFromUserAction" to true), current.parameters()).objectBody()
+            pcs.requireWebAccess()
             if (pcs.optionalString("status") != "success") {
                 throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
             }
@@ -193,7 +191,6 @@ class AppleClient internal constructor(
             if (state.flag("isICDRSDisabled")) {
                 throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
             }
-            if (current.needsPcs) throw AppleFailure(FailureReason.WebAccess, phase = ApplePhase.Approval)
             photoAuthorized = true
         }
         val result = request(requireNotNull(current.photos), PHOTO_QUERY, "POST", query,
@@ -244,7 +241,15 @@ class AppleClient internal constructor(
     )
 
     private suspend fun webAccessState(current: Services): JsonObject =
-        request(endpoints.setup, "/requestWebAccessState", "POST", query = current.parameters()).objectBody()
+        request(endpoints.setup, "/requestWebAccessState", "POST", query = current.parameters())
+            .objectBody().also { it.requireWebAccess() }
+
+    private fun JsonObject.requireWebAccess() {
+        val allowed = get("isWebAccessAllowed") as? com.google.gson.JsonPrimitive
+        if (allowed?.isBoolean == true && !allowed.asBoolean) {
+            throw AppleFailure(FailureReason.WebAccess, phase = ApplePhase.Approval)
+        }
+    }
 
     private fun requirePhotosService(): Services {
         val current = services ?: throw AppleFailure(FailureReason.Reauthenticate)
@@ -257,7 +262,7 @@ class AppleClient internal constructor(
         val id = account.fieldObject("dsInfo").string("dsid")
         val photo = account.child("webservices")?.child("ckdatabasews")
         val current = Services(id, photo?.optionalString("url")?.takeIf(String::isNotBlank)?.let { checkedUrl(it) },
-            clientId, photo?.flag("pcsRequired") == true)
+            clientId)
         saveSession(current)
         services = current
         photoAuthorized = false

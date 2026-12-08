@@ -43,7 +43,7 @@
     <string name="error_code">Apple rejected the code. Check it or request a new one.</string>
     <string name="error_reauth">Sign in again to continue with iCloud Photos.</string>
     <string name="error_web_access">Allow access to iCloud data on the web in your Apple settings, then check photo access again.</string>
-    <string name="error_approval">Apple requires approval for photo access. Request access, confirm on your trusted device, then check access here again.</string>
+    <string name="error_approval">Apple requires approval for photo access. Request access and check your trusted device for a prompt. After confirming, check access here again.</string>
     <string name="error_denied">Apple did not grant access to this photo library. Check that iCloud Photos and web access are enabled for this account.</string>
     <string name="error_service">The Apple service is temporarily unavailable. Try again later.</string>
     <string name="error_response">The Apple service returned an unexpected response. Refresh the library or try again later.</string>
