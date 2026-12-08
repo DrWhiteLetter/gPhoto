@@ -16,7 +16,6 @@
     <string name="preview">Vorschau laden</string>
     <string name="no_preview">Vorschau fehlt</string>
     <string name="video">Video</string>
-    <string name="video_detail">Video · Wiedergabe nicht verfügbar</string>
     <string name="restore">Sitzung wiederaufnehmen</string>
     <string name="sign_in">Bei iCloud anmelden</string>
     <string name="experimental">Der Apple-Zugriff ist experimentell und mit einem echten Konto noch ungeprüft.</string>
@@ -82,4 +81,10 @@
     <string name="trash_demo_done">Aus der Demo-Mediathek entfernt.</string>
     <string name="error_trash_rejected">Das Objekt konnte nicht nach „Zuletzt gelöscht“ verschoben werden. Aktualisiere die Mediathek und versuche es erneut.</string>
     <string name="error_trash_unconfirmed">Das Verschieben konnte nicht bestätigt werden. Aktualisiere die Mediathek und prüfe, ob das Objekt noch angezeigt wird.</string>
+    <string name="video_play">Video abspielen</string>
+    <string name="video_loading">Video wird vorbereitet …</string>
+    <string name="video_unavailable">Für dieses Video steht keine abspielbare Version zur Verfügung.</string>
+    <string name="video_decode_failed">Android konnte dieses Video nicht wiedergeben.</string>
+    <string name="video_too_large">Dieses Video überschreitet das Wiedergabelimit von 160 MiB.</string>
+    <string name="video_pause">Video pausieren</string>
 </resources>

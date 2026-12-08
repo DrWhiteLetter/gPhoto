@@ -7,8 +7,11 @@ import java.io.IOException
 import java.io.OutputStream
 import java.time.Instant
 import java.util.Base64
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.ResponseBody
 
-class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess, PhotoTrash {
+class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess, PhotoTrash, VideoLibrary {
     override suspend fun requestPhotoAccess() = client.requestPhotoAccess()
 
     override suspend fun page(cursor: Long): PhotoPage {
@@ -19,8 +22,7 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
                 "filterBy" to listOf(filter("direction", "STRING", "ASCENDING"), filter("startRank", "INT64", cursor)),
             ),
             "resultsLimit" to 2 * PAGE_SIZE,
-            "desiredKeys" to listOf("masterRef", "recordChangeTag", "filenameEnc", "itemType", "resOriginalRes",
-                "resOriginalFileType", "resOriginalWidth", "resOriginalHeight", "assetDate", "resJPEGThumbRes", "resJPEGMedRes", "resJPEGLargeRes", "resVidSmallRes"),
+            "desiredKeys" to PHOTO_KEYS,
             "zoneID" to PRIMARY_ZONE,
         ))
         val body = result.json
@@ -40,7 +42,7 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         val assets = records.filter { it.string("recordType") == "CPLAsset" }
         val photos = assets.map { asset ->
             val id = asset.string("recordName") ?: invalidResponse()
-            val masterRef = (asset.value("masterRef") as? JsonObject)?.string("recordName") ?: invalidResponse()
+            val masterRef = masterReference(asset) ?: invalidResponse()
             val master = masters[masterRef] ?: invalidResponse()
             photo(id, master, asset, result.session)
         }
@@ -79,43 +81,118 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         }
     }
 
-    override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray? {
-        val sources = photo.sources ?: return null
-        val url = when (size) {
-            PreviewSize.Thumbnail -> sources.thumbnail
-            PreviewSize.Detail -> sources.detail ?: sources.thumbnail
-        } ?: return null
-        return client.readMedia(sources.session, url) { body ->
-            val source = body.source()
-            if (source.request(12L * 1024 * 1024 + 1)) invalidResponse()
-            source.readByteArray()
-        }
+    override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray? = readRendition(
+        photo, { if (size == PreviewSize.Thumbnail) it.thumbnails else it.details },
+    ) { body, _ ->
+        val source = body.source()
+        if (source.request(12L * 1024 * 1024 + 1)) invalidResponse()
+        source.readByteArray()
+    }
+
+    override suspend fun video(photo: Photo, purpose: VideoPurpose, destination: OutputStream): Boolean {
+        require(photo.isVideo)
+        return readRendition(photo, { renditions ->
+            val candidates = when (purpose) {
+                VideoPurpose.Poster -> listOfNotNull(renditions.smallVideo)
+                VideoPurpose.Playback -> listOfNotNull(
+                    renditions.mediumVideo, renditions.fullVideo, renditions.original, renditions.smallVideo,
+                )
+            }
+            candidates.filter { it.bytes == null || it.bytes <= purpose.byteLimit }
+        }) { body, resource ->
+            copyMedia(body, resource.bytes, destination, purpose.byteLimit)
+            true
+        } ?: false
     }
 
     override suspend fun download(photo: Photo, destination: OutputStream) {
-        val sources = photo.sources ?: invalidResponse()
-        val original = sources.original ?: invalidResponse()
-        client.readMedia(sources.session, original) { body ->
-            val expected = photo.metadata.bytes ?: body.contentLength().takeIf { it >= 0 }
-            val headerSize = body.contentLength()
-            if (expected != null && headerSize >= 0 && expected != headerSize) invalidResponse()
-            val input = body.byteStream()
-            val buffer = ByteArray(64 * 1024)
-            var copied = 0L
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                copied += count
-                if (expected != null && copied > expected) invalidResponse()
-                try {
-                    destination.write(buffer, 0, count)
-                } catch (_: IOException) {
-                    throw LocalWriteFailure()
+        readRendition(photo, { listOfNotNull(it.original) }) { body, resource ->
+            copyMedia(body, resource.bytes, destination, Long.MAX_VALUE)
+        } ?: invalidResponse()
+    }
+
+    private suspend fun <T : Any> readRendition(
+        photo: Photo,
+        select: (Renditions) -> List<MediaResource>,
+        read: (ResponseBody, MediaResource) -> T,
+    ): T? {
+        val sources = photo.sources ?: return null
+        val initial = sources.renditions
+        try {
+            return readCandidates(sources.session, select(initial), read)
+        } catch (failure: AppleFailure) {
+            if (!failure.expiredLink) throw failure
+            val renewed = sources.renewal.withLock {
+                if (sources.renditions === initial) {
+                    sources.renditions = refreshRenditions(photo.id, sources)
                 }
+                sources.renditions
             }
-            if (copied == 0L || expected != null && copied != expected) invalidResponse()
+            return readCandidates(sources.session, select(renewed), read)
         }
     }
+
+    private suspend fun <T : Any> readCandidates(
+        session: AppleClient.Services,
+        resources: List<MediaResource>,
+        read: (ResponseBody, MediaResource) -> T,
+    ): T? {
+        var expired: AppleFailure? = null
+        for (resource in resources.distinctBy { it.url }) {
+            try {
+                return client.readMedia(session, resource.url) { read(it, resource) }
+            } catch (failure: AppleFailure) {
+                if (!failure.expiredLink) throw failure
+                expired = failure
+            }
+        }
+        expired?.let { throw it }
+        return null
+    }
+
+    private suspend fun refreshRenditions(id: String, sources: MediaSources): Renditions {
+        val response = client.lookupMedia(sources.session, mapOf(
+            "zoneID" to sources.zone,
+            "records" to listOf(mapOf("recordName" to id), mapOf("recordName" to sources.masterId)),
+            "desiredKeys" to PHOTO_KEYS,
+        ))
+        val records = (response.get("records") as? JsonArray)?.mapNotNull { it as? JsonObject } ?: invalidResponse()
+        val asset = records.singleOrNull { it.string("recordName") == id && it.string("recordType") == "CPLAsset" }
+            ?: invalidResponse()
+        val master = records.singleOrNull {
+            it.string("recordName") == sources.masterId && it.string("recordType") == "CPLMaster"
+        } ?: invalidResponse()
+        if (masterReference(asset) != sources.masterId || (asset.value("isDeleted") as? JsonPrimitive)?.asString == "1") {
+            invalidResponse()
+        }
+        return renditions(asset, master)
+    }
+
+    private fun copyMedia(body: ResponseBody, recordedSize: Long?, destination: OutputStream, limit: Long) {
+        val headerSize = body.contentLength().takeIf { it >= 0 }
+        if ((recordedSize ?: 0) > limit || (headerSize ?: 0) > limit) throw VideoLimitExceeded()
+        if (recordedSize != null && headerSize != null && recordedSize != headerSize) invalidResponse()
+        val expected = recordedSize ?: headerSize
+        val input = body.byteStream()
+        val buffer = ByteArray(64 * 1024)
+        var copied = 0L
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            copied += count
+            if (copied > limit) throw VideoLimitExceeded()
+            if (expected != null && copied > expected) invalidResponse()
+            try {
+                destination.write(buffer, 0, count)
+            } catch (_: IOException) {
+                throw LocalWriteFailure()
+            }
+        }
+        if (copied == 0L || expected != null && copied != expected) invalidResponse()
+    }
+
+    private val AppleFailure.expiredLink: Boolean
+        get() = phase == ApplePhase.Media && httpStatus in setOf(401, 403, 404, 410)
 
     private fun photo(id: String, master: JsonObject, asset: JsonObject, session: AppleClient.Services): Photo {
         val filename = (master.value("filenameEnc") as? JsonPrimitive)?.asString?.let {
@@ -129,12 +206,10 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         }
         val type = (master.value("resOriginalFileType") as? JsonPrimitive)?.asString
         val ext = filename?.substringAfterLast('.', "")?.lowercase()
-        val video = master.value("resVidSmallRes") != null || asset.value("resVidSmallRes") != null ||
+        val renditions = renditions(asset, master)
+        val video = renditions.smallVideo != null || renditions.mediumVideo != null || renditions.fullVideo != null ||
             type in setOf("com.apple.quicktime-movie", "public.mpeg-4", "public.movie", "public.video") ||
             ext in setOf("mov", "mp4", "m4v")
-        val original = (master.value("resOriginalRes") ?: asset.value("resOriginalRes")) as? JsonObject
-        val thumb = resource("resJPEGThumbRes", asset, master)
-        val detail = resource("resJPEGMedRes", asset, master) ?: resource("resJPEGLargeRes", asset, master)
         val mime = when (ext) {
             "jpg", "jpeg" -> "image/jpeg"
             "heic", "heif" -> "image/heic"
@@ -152,9 +227,11 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
                 ?.takeUnless { it == 0L }?.let(Instant::ofEpochMilli),
             width = (master.value("resOriginalWidth") as? JsonPrimitive)?.asString?.toIntOrNull()?.takeIf { it > 0 },
             height = (master.value("resOriginalHeight") as? JsonPrimitive)?.asString?.toIntOrNull()?.takeIf { it > 0 },
-            bytes = original?.string("size")?.toLongOrNull()?.takeIf { it >= 0 },
+            bytes = renditions.original?.bytes,
         )
-        val sources = MediaSources(session, thumb, detail, original?.string("downloadURL"), trashRecord(asset))
+        val trash = trashRecord(asset)
+        val sources = MediaSources(session, master.string("recordName") ?: invalidResponse(),
+            trash?.zone ?: PRIMARY_ZONE, renditions, trash)
         return Photo(id, filename, mime, video, metadata, sources)
     }
 
@@ -166,8 +243,30 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         return TrashRecord(changeTag, if (owner == null) PRIMARY_ZONE else PRIMARY_ZONE + ("ownerRecordName" to owner))
     }
 
-    private fun resource(key: String, asset: JsonObject, master: JsonObject): String? =
-        ((asset.value(key) ?: master.value(key)) as? JsonObject)?.string("downloadURL")
+    private fun masterReference(asset: JsonObject): String? =
+        (asset.value("masterRef") as? JsonObject)?.string("recordName")
+
+    private fun renditions(asset: JsonObject, master: JsonObject): Renditions {
+        fun resource(key: String) = resource(key, asset, master)
+        val thumbnail = resource("resJPEGThumbRes")
+        val medium = resource("resJPEGMedRes")
+        val large = resource("resJPEGLargeRes")
+        return Renditions(
+            thumbnails = listOfNotNull(thumbnail, medium, large),
+            details = listOfNotNull(medium, large, thumbnail),
+            original = resource("resOriginalRes", master, asset),
+            smallVideo = resource("resVidSmallRes"),
+            mediumVideo = resource("resVidMedRes"),
+            fullVideo = resource("resVidFullRes"),
+        )
+    }
+
+    private fun resource(key: String, asset: JsonObject, master: JsonObject): MediaResource? =
+        listOf(asset, master).firstNotNullOfOrNull { record ->
+            val field = record.value(key) as? JsonObject ?: return@firstNotNullOfOrNull null
+            val url = field.string("downloadURL") ?: return@firstNotNullOfOrNull null
+            MediaResource(url, field.string("size")?.toLongOrNull()?.takeIf { it >= 0 })
+        }
 
     private fun JsonObject.value(key: String) =
         (((get("fields") as? JsonObject)?.get(key) as? JsonObject)?.get("value"))?.takeUnless { it.isJsonNull }
@@ -179,18 +278,39 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
 
     private companion object {
         const val PAGE_SIZE = 30
+        val PHOTO_KEYS = listOf(
+            "masterRef", "recordChangeTag", "filenameEnc", "itemType", "isDeleted", "resOriginalRes",
+            "resOriginalFileType", "resOriginalWidth", "resOriginalHeight", "assetDate", "resJPEGThumbRes",
+            "resJPEGMedRes", "resJPEGLargeRes", "resVidSmallRes", "resVidMedRes", "resVidFullRes",
+        )
         val PRIMARY_ZONE = mapOf("zoneName" to "PrimarySync", "zoneType" to "REGULAR_CUSTOM_ZONE")
     }
 }
 
 class LocalWriteFailure : RuntimeException()
 
+class VideoLimitExceeded : RuntimeException()
+
 internal class MediaSources(
     val session: AppleClient.Services,
-    val thumbnail: String?,
-    val detail: String?,
-    val original: String?,
+    val masterId: String,
+    val zone: Map<String, String>,
+    initialRenditions: Renditions,
     val trashRecord: TrashRecord?,
+) {
+    @Volatile var renditions = initialRenditions
+    val renewal = Mutex()
+}
+
+internal class Renditions(
+    val thumbnails: List<MediaResource>,
+    val details: List<MediaResource>,
+    val original: MediaResource?,
+    val smallVideo: MediaResource?,
+    val mediumVideo: MediaResource?,
+    val fullVideo: MediaResource?,
 )
+
+internal class MediaResource(val url: String, val bytes: Long?)
 
 internal class TrashRecord(val changeTag: String, val zone: Map<String, String>)

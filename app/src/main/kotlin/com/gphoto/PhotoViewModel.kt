@@ -34,7 +34,7 @@ import kotlinx.coroutines.withContext
 internal enum class Screen { Welcome, Login, Verification, Demo, Cloud }
 internal enum class Action(@StringRes val title: Int) {
     Restore(R.string.restore), SignIn(R.string.sign_in), SendCode(R.string.send_code),
-    Verify(R.string.verify), Library(R.string.library), Approval(R.string.approve), Preview(R.string.preview),
+    Verify(R.string.verify), Library(R.string.library), Approval(R.string.approve), Preview(R.string.preview), PlayVideo(R.string.video_play),
     Export(R.string.export), SignOut(R.string.sign_out), Trash(R.string.trash_action),
 }
 
@@ -67,7 +67,7 @@ internal data class PhotoState(
 internal class PhotoViewModel(application: Application) : AndroidViewModel(application) {
     private val account = AppleClient(KeystoreSessionStore(application, "apple-photos"))
     private val cloud = ApplePhotoLibrary(account)
-    private var demo = DemoLibrary()
+    private var demo = DemoLibrary { application.resources.openRawResource(R.raw.demo_video) }
     private val exporter = PhotoExporter(File(application.cacheDir, "photo-export"))
     private val mutable = MutableStateFlow(PhotoState())
     val state = mutable.asStateFlow()
@@ -76,7 +76,11 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     val trash: PhotoTrash get() = if (mutable.value.screen == Screen.Demo) demo else cloud
     private var operation: Job? = null
 
-    private val stageCleanup = viewModelScope.async(Dispatchers.IO) { exporter.discardAbandonedStages() }
+    private val stageCleanup = viewModelScope.async(Dispatchers.IO) {
+        exporter.discardAbandonedStages()
+        application.cacheDir.listFiles { file -> file.name.startsWith("gphoto-playback-") }
+            ?.forEach { it.delete() }
+    }
 
     init { restore() }
 
@@ -99,7 +103,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         viewModelScope.launch {
             if (state.value.busy == Action.Restore) operation?.cancelAndJoin()
             if (state.value.screen != Screen.Welcome || state.value.busy != null) return@launch
-            demo = DemoLibrary()
+            demo = DemoLibrary { getApplication<Application>().resources.openRawResource(R.raw.demo_video) }
             mutable.value = PhotoState(screen = Screen.Demo)
             nextPage()
         }

@@ -28,8 +28,8 @@ class DemoLibraryTest {
         assertNull(second.nextCursor)
 
         val photo = second.photos.first()
-        assertDimensions(demo.preview(photo, PreviewSize.Thumbnail), 360, 288)
-        assertDimensions(demo.preview(photo, PreviewSize.Detail), 900, 720)
+        assertDimensions(requireNotNull(demo.preview(photo, PreviewSize.Thumbnail)), 360, 288)
+        assertDimensions(requireNotNull(demo.preview(photo, PreviewSize.Detail)), 900, 720)
     }
 
     @Test

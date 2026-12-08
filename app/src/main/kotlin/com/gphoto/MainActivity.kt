@@ -30,6 +30,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -338,11 +339,8 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGri
                     .clickable(enabled = state.busy == null, onClickLabel = stringResource(R.string.detail)) { model.select(photo) },
                 contentAlignment = Alignment.Center,
             ) {
-                if (photo.isVideo) {
-                    Text(stringResource(R.string.video), color = MaterialTheme.colorScheme.primary)
-                } else {
-                    Preview(model.previews, model.library, photo, PreviewSize.Thumbnail)
-                }
+                Preview(model.previews, model.library, photo, PreviewSize.Thumbnail)
+                if (photo.isVideo) VideoBadge(Modifier.align(Alignment.BottomEnd))
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -357,6 +355,21 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGri
                     photos.isEmpty() -> Text(stringResource(R.string.empty))
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun VideoBadge(modifier: Modifier = Modifier, compact: Boolean = false) {
+    Surface(
+        modifier = modifier.padding(3.dp), shape = RoundedCornerShape(4.dp),
+        color = Color.Black.copy(alpha = 0.72f), contentColor = Color.White,
+    ) {
+        if (compact) {
+            Icon(Icons.Filled.PlayArrow, stringResource(R.string.video), Modifier.padding(2.dp).size(12.dp))
+        } else {
+            Text(stringResource(R.string.video), Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelSmall)
         }
     }
 }
@@ -391,7 +404,7 @@ internal fun Preview(
         )
         !result.loaded && size == PreviewSize.Detail -> CircularProgressIndicator(Modifier.size(28.dp))
         result.failure != null && size == PreviewSize.Detail -> FeedbackCard(requireNotNull(result.failure))
-        result.loaded -> Text(stringResource(R.string.no_preview), Modifier.padding(8.dp), style = MaterialTheme.typography.labelMedium)
+        result.loaded && !photo.isVideo -> Text(stringResource(R.string.no_preview), Modifier.padding(8.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -423,7 +436,11 @@ internal fun FeedbackCard(feedback: Feedback) {
         FailureReason.Network -> R.string.error_network
         FailureReason.TrashRejected -> R.string.error_trash_rejected
         FailureReason.TrashUnconfirmed -> R.string.error_trash_unconfirmed
-        null -> if (feedback.action == Action.Export) R.string.error_export else R.string.error_generic
+        null -> when (feedback.action) {
+            Action.Export -> R.string.error_export
+            Action.PlayVideo -> R.string.video_unavailable
+            else -> R.string.error_generic
+        }
     })
     val status = feedback.status?.let { stringResource(R.string.diagnosis_http, it) }
     val diagnosis = listOfNotNull(

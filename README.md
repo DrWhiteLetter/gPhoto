@@ -1,6 +1,6 @@
 # gPhoto
 
-gPhoto ist eine eigenständige Android-App für iCloud-Fotos und eine lokale Demo. Im Raster lassen sich Fotos seitenweise öffnen und ihre Originale in einen gewählten Android-Ordner speichern. Videos sind als solche gekennzeichnet. Die App verwendet Kotlin, Jetpack Compose und die Android-Sprachauswahl für Deutsch und Englisch.
+gPhoto ist eine eigenständige Android-App für iCloud-Fotos und eine lokale Demo. Im Raster lassen sich Fotos seitenweise öffnen und ihre Originale in einen gewählten Android-Ordner speichern. Videos zeigen ein Vorschaubild, sofern eine passende Rendition vorliegt, und lassen sich in der Bildansicht abspielen. Die App verwendet Kotlin, Jetpack Compose und die Android-Sprachauswahl für Deutsch und Englisch.
 
 ## Bauen und starten
 
@@ -22,7 +22,9 @@ Die Mediathek zeigt ein kompaktes Raster und die Anzahl der geladenen Objekte. I
 
 In der Bildansicht wechselst du per horizontalem Wisch oder Filmstreifen zum nächsten Foto. Wische auf dem Bild nach oben oder tippe auf das **Info-Symbol**, um die verfügbaren Metadaten zu sehen.
 
-Miniaturen und Detailbilder werden in einem bis zu 32 MiB großen Arbeitsspeicher-Cache wiederverwendet. Eine Abmeldung oder eine Aktualisierung der Mediathek leert den Cache.
+gPhoto hält dekodierte und komprimierte Vorschaubilder in zwei begrenzten Arbeitsspeicher-Caches von je bis zu 32 MiB. Bei einer Abmeldung oder einer Aktualisierung der Mediathek werden sie geleert. Bei einem abgelaufenen iCloud-Medienlink fragt gPhoto die Renditionen des betreffenden Objekts erneut ab.
+
+Die Videowiedergabe lädt eine verfügbare Rendition bis 160 MiB vorübergehend in den privaten App-Speicher. Android muss den Codec unterstützen. Beim Verlassen des Videos wird die temporäre Datei aufgeräumt. Die Demo enthält einen synthetischen H.264-Clip.
 
 ## Android-Tests
 

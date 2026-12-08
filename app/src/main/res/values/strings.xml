@@ -16,7 +16,6 @@
     <string name="preview">Load preview</string>
     <string name="no_preview">Preview unavailable</string>
     <string name="video">Video</string>
-    <string name="video_detail">Video · Playback unavailable</string>
     <string name="restore">Resume session</string>
     <string name="sign_in">Sign in to iCloud</string>
     <string name="experimental">Apple access is experimental and has yet to be verified with a live account.</string>
@@ -82,4 +81,10 @@
     <string name="trash_demo_done">Removed from the demo library.</string>
     <string name="error_trash_rejected">The item could not be moved to Recently Deleted. Refresh the library and try again.</string>
     <string name="error_trash_unconfirmed">The move could not be confirmed. Refresh the library to check whether the item is still there.</string>
+    <string name="video_play">Play video</string>
+    <string name="video_loading">Preparing video…</string>
+    <string name="video_unavailable">No compatible video rendition is available for playback.</string>
+    <string name="video_decode_failed">Android could not play this video.</string>
+    <string name="video_too_large">This video exceeds the 160 MiB playback limit.</string>
+    <string name="video_pause">Pause video</string>
 </resources>

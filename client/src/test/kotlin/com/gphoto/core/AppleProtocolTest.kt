@@ -366,6 +366,71 @@ class AppleProtocolTest {
         }
     }
 
+    @Test
+    fun `expired thumbnails renew both exact records and reuse the refreshed link`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("alpha"))
+            val photo = library.page(0).photos.single()
+            repeat(2) { server.recorded() }
+            server.enqueue(MockResponse().setResponseCode(403))
+            server.enqueue(MockResponse().setResponseCode(403))
+            server.enqueue(server.records("alpha", mediaSuffix = "-fresh"))
+            server.enqueue(json("new-thumbnail"))
+            server.enqueue(json("reused-thumbnail"))
+
+            assertContentEquals("new-thumbnail".encodeToByteArray(), library.preview(photo, PreviewSize.Thumbnail))
+            assertContentEquals("reused-thumbnail".encodeToByteArray(), library.preview(photo, PreviewSize.Thumbnail))
+            assertEquals("/alpha/thumb", server.recorded().path)
+            assertEquals("/alpha/detail", server.recorded().path)
+            val lookup = server.recorded()
+            assertTrue(lookup.requestUrl?.encodedPath.orEmpty().endsWith("/production/private/records/lookup"))
+            val records = JsonParser.parseString(lookup.body.readUtf8()).asJsonObject["records"].asJsonArray
+            assertEquals(listOf("alpha", "m-alpha"), records.map { it.asJsonObject["recordName"].asString })
+            repeat(2) { assertEquals("/alpha-fresh/thumb", server.recorded().path) }
+        }
+    }
+
+    @Test
+    fun `video uses a small clip for a poster and the medium rendition for playback`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("clip", video = "clip", includeVideoRenditions = true))
+            val video = library.page(0).photos.single()
+            repeat(2) { server.recorded() }
+            assertTrue(video.isVideo)
+            assertNull(library.preview(video, PreviewSize.Thumbnail))
+            server.enqueue(json("tiny"))
+            server.enqueue(json("medium"))
+            val poster = ByteArrayOutputStream()
+            val playback = ByteArrayOutputStream()
+            assertTrue(library.video(video, VideoPurpose.Poster, poster))
+            assertTrue(library.video(video, VideoPurpose.Playback, playback))
+            assertEquals("tiny", poster.toString())
+            assertEquals("medium", playback.toString())
+            assertEquals("/clip/video-small", server.recorded().path)
+            assertEquals("/clip/video-medium", server.recorded().path)
+        }
+    }
+
+    @Test
+    fun `video with unknown size enforces the limit before writing an oversized transfer`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("clip", video = "clip", includeVideoRenditions = true))
+            val video = library.page(0).photos.single()
+            repeat(2) { server.recorded() }
+            server.enqueue(MockResponse().setHeader("Content-Length", VideoPurpose.Poster.byteLimit + 1))
+            val poster = ByteArrayOutputStream()
+            assertFailsWith<VideoLimitExceeded> { library.video(video, VideoPurpose.Poster, poster) }
+            assertEquals(0, poster.size())
+            assertEquals("/clip/video-small", server.recorded().path)
+        }
+    }
+
     private fun MockWebServer.client(store: MemoryStore = MemoryStore()) =
         AppleClient(store, AppleClient.Endpoints(url("/auth"), url("/setup"), true),
             OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build())
@@ -400,17 +465,25 @@ class AppleProtocolTest {
         enqueue(account())
     }
 
-    private fun MockWebServer.records(vararg ids: String, video: String? = null, bytes: Int = 8, revision: Boolean = true): MockResponse {
+    private fun MockWebServer.records(vararg ids: String, video: String? = null, bytes: Int = 8, revision: Boolean = true,
+        mediaSuffix: String = "", includeVideoRenditions: Boolean = false,
+    ): MockResponse {
         val entries = ids.joinToString(",") { id ->
             val type = if (id == video) "public.mpeg-4" else "public.jpeg"
             val changeTag = if (revision) """"recordChangeTag":"asset-$id-revision",""" else ""
+            val previewFields = if (includeVideoRenditions) """
+                "resVidSmallRes":{"value":{"downloadURL":"${url("/$id/video-small")}"}},
+                "resVidMedRes":{"value":{"downloadURL":"${url("/$id/video-medium")}","size":6}},
+            """.trimIndent() else """
+                "resJPEGThumbRes":{"value":{"downloadURL":"${url("/$id$mediaSuffix/thumb")}"}},
+                "resJPEGMedRes":{"value":{"downloadURL":"${url("/$id$mediaSuffix/detail")}"}},
+            """.trimIndent()
             """
             {"recordType":"CPLAsset","recordName":"$id",${changeTag}"fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":1700000000000}}},
             {"recordType":"CPLMaster","recordName":"m-$id","fields":{
                 "filenameEnc":{"value":"c2FtcGxlLmpwZw=="},"resOriginalFileType":{"value":"$type"},
                 "resOriginalWidth":{"value":4032},"resOriginalHeight":{"value":3024},
-                "resJPEGThumbRes":{"value":{"downloadURL":"${url("/$id/thumb")}"}},
-                "resJPEGMedRes":{"value":{"downloadURL":"${url("/$id/detail")}"}},
+                $previewFields
                 "resOriginalRes":{"value":{"downloadURL":"${url("/$id/original")}","size":$bytes}}
             }}""".trimIndent()
         }

@@ -28,6 +28,16 @@ interface PhotoLibrary {
     suspend fun download(photo: Photo, destination: OutputStream)
 }
 
+interface VideoLibrary {
+    /** Returns false when no version fits the requested purpose. */
+    suspend fun video(photo: Photo, purpose: VideoPurpose, destination: OutputStream): Boolean
+}
+
+enum class VideoPurpose(val byteLimit: Long) {
+    Poster(8L * 1024 * 1024),
+    Playback(160L * 1024 * 1024),
+}
+
 interface PhotoTrash {
     fun canMoveToTrash(photo: Photo): Boolean
     suspend fun moveToTrash(photo: Photo)

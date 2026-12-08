@@ -200,6 +200,13 @@ class AppleClient internal constructor(
         PhotoQuery(current, result)
     }
 
+    internal suspend fun lookupMedia(session: Services, query: Map<String, Any>): JsonObject = mutex.withLock {
+        if (session !== services) throw AppleFailure(FailureReason.Reauthenticate, phase = ApplePhase.Media)
+        if (!photoAuthorized) throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
+        request(requireNotNull(session.photos), PHOTO_LOOKUP, "POST", query,
+            session.parameters() + ("remapEnums" to "true"), photos = true).objectBody()
+    }
+
     internal suspend fun updatePhoto(session: Services, mutation: Map<String, Any>): JsonObject = withPhotoService { current ->
         if (session !== current) throw AppleFailure(FailureReason.TrashRejected, phase = ApplePhase.Trash)
         if (!photoAuthorized) throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
@@ -239,7 +246,7 @@ class AppleClient internal constructor(
             contentClient.newCall(request).readResponse { response ->
                 when (response.code) {
                     200 -> read(response.body ?: invalidResponse())
-                    401, 403, 404 -> throw AppleFailure(FailureReason.InvalidResponse, response.code, ApplePhase.Media)
+                    401, 403, 404, 410 -> throw AppleFailure(FailureReason.InvalidResponse, response.code, ApplePhase.Media)
                     else -> Reply(response.code, response.headers, "", ApplePhase.Media).run {
                         requireSuccess()
                         invalidResponse()
@@ -473,6 +480,7 @@ class AppleClient internal constructor(
         const val PHOTO_RECORDS = "/database/1/com.apple.photos.cloud/production/private/records"
         const val PHOTO_QUERY = "$PHOTO_RECORDS/query"
         const val PHOTO_MODIFY = "$PHOTO_RECORDS/modify"
+        const val PHOTO_LOOKUP = "$PHOTO_RECORDS/lookup"
         const val ORIGIN = "https://www.icloud.com"
         const val CLIENT_ID = "d39ba9916b7251055b22c7f910e2ea796ee65e98b2ddecea8f5dde8d9d1a815d"
         const val SESSION_TOKEN = "X-Apple-Session-Token"

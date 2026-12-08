@@ -12,7 +12,10 @@ import com.gphoto.core.PhotoPage
 import com.gphoto.core.PhotoTrash
 import com.gphoto.core.PhotoMetadata
 import com.gphoto.core.PreviewSize
+import com.gphoto.core.VideoLibrary
+import com.gphoto.core.VideoPurpose
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -21,13 +24,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Seeded landscape illustrations. All renditions are generated locally from the same seed. */
-internal class DemoLibrary : PhotoLibrary, PhotoTrash {
+internal class DemoLibrary(private val openVideo: (() -> InputStream)? = null) : PhotoLibrary, PhotoTrash, VideoLibrary {
     private var photos = (1..18).map { number ->
         Photo(
             "demo-$number", "gPhoto-%02d.jpg".format(java.util.Locale.ROOT, number), "image/jpeg",
             metadata = PhotoMetadata(Instant.parse("2026-01-18T12:00:00Z").minus(number.toLong(), ChronoUnit.DAYS), 1800, 1440),
         )
-    }
+    } + listOfNotNull(openVideo?.let {
+        Photo("demo-video", "gPhoto-Demo.mp4", "video/mp4", isVideo = true, metadata = PhotoMetadata(width = 480, height = 270))
+    })
 
     override suspend fun page(cursor: Long): PhotoPage {
         val offset = cursor.toInt().coerceIn(0, photos.size)
@@ -42,12 +47,24 @@ internal class DemoLibrary : PhotoLibrary, PhotoTrash {
         photos = photos.filterNot { it.id == photo.id }
     }
 
-    override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray = ByteArrayOutputStream().use { output ->
-        render(photo, if (size == PreviewSize.Thumbnail) 360 else 900, output)
-        output.toByteArray()
+    override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray? {
+        if (photo.isVideo) return null
+        return ByteArrayOutputStream().use { output ->
+            render(photo, if (size == PreviewSize.Thumbnail) 360 else 900, output)
+            output.toByteArray()
+        }
     }
 
-    override suspend fun download(photo: Photo, destination: OutputStream) = render(photo, 1800, destination)
+    override suspend fun download(photo: Photo, destination: OutputStream) {
+        if (photo.isVideo) check(video(photo, VideoPurpose.Playback, destination))
+        else render(photo, 1800, destination)
+    }
+
+    override suspend fun video(photo: Photo, purpose: VideoPurpose, destination: OutputStream): Boolean {
+        if (!photo.isVideo || openVideo == null) return false
+        withContext(Dispatchers.IO) { openVideo.invoke().use { it.copyTo(destination) } }
+        return true
+    }
 
     private suspend fun render(photo: Photo, width: Int, output: OutputStream) = withContext(Dispatchers.Default) {
         val seed = photo.id.substringAfter('-').toInt()

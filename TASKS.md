@@ -43,6 +43,10 @@ Die Mediathek zeigt geladene Objekte und ein kompaktes Raster. Im Menü lassen s
 
 Fotoinfo, Originalexport und Papierkorb sind per Symbol erreichbar. Im Demo-Ablauf blieben Foto und Objektzahl nach Abbruch unverändert. Nach Bestätigung sank die Zahl von neun auf acht und die zweite Seite ließ sich vollständig nachladen. Der Export über das Download-Symbol speicherte das ausgewählte JPEG. Drei HTTP-Mocks prüfen die bedingte Aktualisierung, fehlende oder veraltete Revisionen, die Bestätigung des richtigen Assets und den Verzicht auf automatische Wiederholung bei Verbindungsabbruch. Die Live-Prüfung des Verschiebens und der Wiederherstellung setzt ein dafür freigegebenes synthetisches Testobjekt voraus.
 
+## Vorschaubilder und Video in 0.1.7
+
+gPhoto behält komprimierte Vorschaudaten auch dann im Arbeitsspeicher, wenn das dekodierte Bitmap verdrängt wurde. Ein HTTP-Mock bestätigt, dass ein abgelaufener Medienlink über die exakten IDs von Asset und Master erneuert und anschließend wiederverwendet wird. Die Videovorschau verwendet ein Standbild, sofern verfügbar, und kann ein Bild aus einer kleinen Videorendition erzeugen. Android-Instrumentierung prüft den Cache und die Bildextraktion am synthetischen H.264-Clip. Videorenditionen, Größenlimit und Link-Erneuerung sind mit HTTP-Mocks geprüft. Im Emulator wurden das Video-Standbild, Wiedergabe, Pause und das Aufräumen der temporären Datei beim Schließen bestätigt.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

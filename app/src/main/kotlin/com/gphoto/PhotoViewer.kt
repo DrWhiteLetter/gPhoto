@@ -140,8 +140,12 @@ internal fun PhotoViewer(
                             .background(MaterialTheme.colorScheme.surfaceContainerLowest),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (shown.isVideo) Text(stringResource(R.string.video_detail))
-                        else Preview(previews, library, shown, PreviewSize.Detail)
+                        if (shown.isVideo) {
+                            VideoViewer(library, previews, shown, index == pager.settledPage &&
+                                !pager.isScrollInProgress && !infoOpen && navigationEnabled)
+                        } else {
+                            Preview(previews, library, shown, PreviewSize.Detail)
+                        }
                     }
                 }
 
@@ -282,8 +286,8 @@ private fun Filmstrip(
                     .padding(3.dp).clip(RoundedCornerShape(4.dp)),
                 contentAlignment = Alignment.Center,
             ) {
-                if (photo.isVideo) Text(stringResource(R.string.video), style = MaterialTheme.typography.labelSmall)
-                else Preview(previews, library, photo, PreviewSize.Thumbnail, description = false)
+                Preview(previews, library, photo, PreviewSize.Thumbnail, description = false)
+                if (photo.isVideo) VideoBadge(Modifier.align(Alignment.BottomEnd), compact = true)
             }
         }
     }

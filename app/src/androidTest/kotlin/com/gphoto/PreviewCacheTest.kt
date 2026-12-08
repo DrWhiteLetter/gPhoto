@@ -1,6 +1,7 @@
 package com.gphoto
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
@@ -21,7 +22,7 @@ class PreviewCacheTest {
         val library = object : PhotoLibrary by demo {
             override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
                 requested.add(size)
-                return demo.preview(photo, size)
+                return requireNotNull(demo.preview(photo, size))
             }
         }
         val cache = PreviewCache()
@@ -59,6 +60,38 @@ class PreviewCacheTest {
     }
 
     @Test
+    fun evictedBitmapIsDecodedFromCachedBytesWithoutCallingTheLibraryAgain() = runBlocking {
+        val demo = DemoLibrary()
+        val (first, second) = demo.page(0).photos
+        val size = PreviewSize.Thumbnail
+        val bytes = requireNotNull(PreviewCache().load(demo, first, size)).allocationByteCount
+        var requests = 0
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray? {
+                requests++
+                return demo.preview(photo, size)
+            }
+        }
+        val cache = PreviewCache(maxBytes = bytes)
+        assertNotNull(cache.load(library, first, size))
+        assertNotNull(cache.load(library, second, size))
+        assertNull(cache.cached(library, first, size))
+        assertNotNull(cache.load(library, first, size))
+        assertEquals(2, requests)
+    }
+
+    @Test
+    fun videoWithoutAStillGetsAThumbnailFromTheSmallClip() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val library = DemoLibrary { context.resources.openRawResource(R.raw.demo_video) }
+        val clip = library.page(18).photos.single()
+        assertTrue(clip.isVideo)
+        val frame = requireNotNull(PreviewCache().load(library, clip, PreviewSize.Thumbnail))
+        assertTrue(frame.width > 0 && frame.width <= 320)
+        assertTrue(frame.height > 0 && frame.height < frame.width)
+    }
+
+    @Test
     fun loadStartedBeforeCacheClearCannotPutTheImageBack() = runBlocking {
         val demo = DemoLibrary()
         val photo = demo.page(0).photos.first()
@@ -68,7 +101,7 @@ class PreviewCacheTest {
             override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
                 started.complete(Unit)
                 finish.await()
-                return demo.preview(photo, size)
+                return requireNotNull(demo.preview(photo, size))
             }
         }
         val cache = PreviewCache()
