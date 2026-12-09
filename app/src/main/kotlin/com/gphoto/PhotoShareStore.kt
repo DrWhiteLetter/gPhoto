@@ -12,10 +12,16 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 internal class PhotoShareProvider : FileProvider()
@@ -43,25 +49,35 @@ internal class PhotoShareStore(context: Context) {
                 val limit = minOf(SHARE_LIMIT, STORAGE_LIMIT - retained)
                 val folder = Files.createTempDirectory(root.toPath(), "share-").toFile()
                 staged = folder
-                var written = 0L
-                val job = currentCoroutineContext()
-                val files = photos.mapIndexed { index, photo ->
-                    job.ensureActive()
-                    val subfolder = File(folder, index.toString())
-                    if (!subfolder.mkdir()) throw IOException("Share staging unavailable")
-                    val target = File(subfolder, safeName(photo))
-                    target.outputStream().use { file ->
-                        library.download(photo, object : OutputStream() {
-                            override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
-                            override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                                job.ensureActive()
-                                if (written + length > limit) throw ShareLimitExceeded()
-                                file.write(bytes, offset, length)
-                                written += length
+                val remaining = AtomicLong(limit)
+                val slots = Semaphore(2)
+                val files = coroutineScope {
+                    photos.mapIndexed { index, photo ->
+                        async {
+                            slots.withPermit {
+                                val job = currentCoroutineContext()
+                                val subfolder = File(folder, index.toString())
+                                if (!subfolder.mkdir()) throw IOException("Share staging unavailable")
+                                val target = File(subfolder, safeName(photo))
+                                target.outputStream().buffered(64 * 1024).use { file ->
+                                    library.download(photo, object : OutputStream() {
+                                        override fun write(value: Int) {
+                                            job.ensureActive()
+                                            if (remaining.decrementAndGet() < 0) throw ShareLimitExceeded()
+                                            file.write(value)
+                                        }
+
+                                        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                                            job.ensureActive()
+                                            if (remaining.addAndGet(-length.toLong()) < 0) throw ShareLimitExceeded()
+                                            file.write(bytes, offset, length)
+                                        }
+                                    })
+                                }
+                                FileProvider.getUriForFile(context, "${context.packageName}.share", target)
                             }
-                        })
-                    }
-                    FileProvider.getUriForFile(context, "${context.packageName}.share", target)
+                        }
+                    }.awaitAll()
                 }
                 val types = photos.map(Photo::mimeType).distinct()
                 val typeFamilies = types.map { it.substringBefore('/') }.distinct()
@@ -75,7 +91,7 @@ internal class PhotoShareStore(context: Context) {
                 }
                 intent.setType(mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 intent.clipData = clip
-                job.ensureActive()
+                currentCoroutineContext().ensureActive()
                 intent
             }
             retainedForSharing = true

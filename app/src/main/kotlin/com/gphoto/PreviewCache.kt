@@ -11,81 +11,144 @@ import com.gphoto.core.PreviewSize
 import com.gphoto.core.VideoLibrary
 import com.gphoto.core.VideoLimitExceeded
 import com.gphoto.core.VideoPurpose
-import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-internal class PreviewCache(maxBytes: Int = 32 * 1024 * 1024, encodedMaxBytes: Int = 32 * 1024 * 1024) {
+internal class PreviewCache(
+    private val cacheDir: File? = null,
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+    maxBytes: Int = previewBudget() * 2 / 3,
+    encodedMaxBytes: Int = previewBudget() * 2 / 3,
+) {
     // A refreshed listing creates new photo instances, even when stable asset IDs match.
     private data class Key(val library: PhotoLibrary, val photo: Photo, val size: PreviewSize)
 
-    private val entries = object : LruCache<Key, Bitmap>(maxBytes) {
-        override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
+    private class Pool(bitmapBudget: Int, encodedBudget: Int) {
+        val bitmaps = object : LruCache<Key, Bitmap>(bitmapBudget) {
+            override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
+        }
+        val encoded = object : LruCache<Key, ByteArray>(encodedBudget) {
+            override fun sizeOf(key: Key, value: ByteArray) = value.size
+        }
     }
-    private val encoded = object : LruCache<Key, ByteArray>(encodedMaxBytes) {
-        override fun sizeOf(key: Key, value: ByteArray) = value.size
+
+    private class Flight {
+        lateinit var task: Deferred<Result<Bitmap?>>
+        var readers = 0
     }
+
+    private val thumbnails = Pool(maxBytes, encodedMaxBytes)
+    private val details = Pool(previewBudget() / 3, previewBudget() / 3)
+    private val lock = Any()
+    private val flights = mutableMapOf<Key, Flight>()
     private val loadSlots = Semaphore(4)
-    private var generation = 0L
+    private val posterSlot = Semaphore(1)
 
     fun cached(library: PhotoLibrary, photo: Photo, size: PreviewSize): Bitmap? =
-        entries.get(Key(library, photo, size))
+        pool(size).bitmaps.get(Key(library, photo, size))
 
     suspend fun load(library: PhotoLibrary, photo: Photo, size: PreviewSize): Bitmap? {
         val key = Key(library, photo, size)
-        val current = synchronized(entries) {
-            entries.get(key)?.let { return it }
-            generation
+        val pool = pool(size)
+        val flight = synchronized(lock) {
+            pool.bitmaps.get(key)?.let { return it }
+            flights.getOrPut(key) {
+                val entry = Flight()
+                entry.task = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                    try {
+                        Result.success(loadSlots.withPermit { fetch(key, pool, entry) })
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        Result.failure(failure)
+                    }
+                }
+                entry
+            }.also { it.readers++ }
         }
-        return loadSlots.withPermit {
-            val stored = synchronized(entries) {
-                if (current != generation) return null
-                entries.get(key)?.let { return it }
-                encoded.get(key)
+        return try {
+            flight.task.await().getOrThrow()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (synchronized(lock) { flights[key] === flight }) throw cancelled
+            null
+        } finally {
+            synchronized(lock) {
+                if (--flight.readers == 0 && flights[key] === flight) {
+                    flights.remove(key)
+                    flight.task.cancel()
+                }
             }
-            val bytes = stored ?: loadBytes(library, photo, size) ?: return null
-            val bitmap = withContext(Dispatchers.Default) { decode(bytes, size) } ?: return null
-            synchronized(entries) {
-                if (current != generation) return null
-                if (stored == null) encoded.put(key, bytes)
-                entries.put(key, bitmap)
+        }
+    }
+
+    fun remove(library: PhotoLibrary, photo: Photo) = synchronized(lock) {
+        PreviewSize.entries.forEach { size ->
+            val key = Key(library, photo, size)
+            flights.remove(key)?.task?.cancel()
+            pool(size).apply {
+                bitmaps.remove(key)
+                encoded.remove(key)
             }
-            bitmap
         }
     }
 
-    fun remove(library: PhotoLibrary, photo: Photo) = synchronized(entries) {
-        generation++
-        PreviewSize.entries.forEach {
-            val key = Key(library, photo, it)
-            entries.remove(key)
-            encoded.remove(key)
+    fun clear() = synchronized(lock) {
+        val tasks = flights.values.map(Flight::task)
+        flights.clear()
+        tasks.forEach { it.cancel() }
+        listOf(thumbnails, details).forEach {
+            it.bitmaps.evictAll()
+            it.encoded.evictAll()
         }
     }
 
-    fun clear() = synchronized(entries) {
-        generation++
-        entries.evictAll()
-        encoded.evictAll()
-    }
+    private fun pool(size: PreviewSize) = if (size == PreviewSize.Thumbnail) thumbnails else details
 
-    private suspend fun loadBytes(library: PhotoLibrary, photo: Photo, size: PreviewSize): ByteArray? {
-        val still = try {
+    private suspend fun fetch(key: Key, pool: Pool, flight: Flight): Bitmap? {
+        val (library, photo, size) = key
+        val stored = pool.encoded.get(key)
+        val bytes = stored ?: try {
             library.preview(photo, size)
         } catch (failure: AppleFailure) {
             if (!photo.isVideo || failure.phase != ApplePhase.Media) throw failure
             null
         }
-        if (still != null || !photo.isVideo || library !is VideoLibrary) return still
-        val clip = ByteArrayOutputStream()
-        val available = try {
-            library.video(photo, VideoPurpose.Poster, clip)
-        } catch (_: VideoLimitExceeded) {
-            false
+        val bitmap = if (bytes != null) {
+            withContext(Dispatchers.Default) { decode(bytes, size) }
+        } else if (photo.isVideo && library is VideoLibrary && cacheDir != null) {
+            posterSlot.withPermit { loadPoster(library, photo, size, cacheDir) }
+        } else null
+        currentCoroutineContext().ensureActive()
+        return synchronized(lock) {
+            if (flights[key] !== flight || bitmap == null) return@synchronized null
+            if (stored == null && bytes != null) pool.encoded.put(key, bytes)
+            pool.bitmaps.put(key, bitmap)
+            bitmap
         }
-        return if (available) withContext(Dispatchers.Default) { videoPoster(clip.toByteArray(), previewLimit(size)) } else null
+    }
+
+    private suspend fun loadPoster(library: VideoLibrary, photo: Photo, size: PreviewSize, directory: File): Bitmap? {
+        val clip = File.createTempFile("gphoto-poster-", ".mp4", directory)
+        try {
+            if (!clip.outputStream().buffered().use { library.video(photo, VideoPurpose.Poster, it) }) return null
+            currentCoroutineContext().ensureActive()
+            return videoPoster(clip, previewLimit(size))
+        } catch (_: VideoLimitExceeded) {
+            return null
+        } finally {
+            clip.delete()
+        }
     }
 
     private fun previewLimit(size: PreviewSize) = if (size == PreviewSize.Thumbnail) 320 else 1600
@@ -101,3 +164,6 @@ internal class PreviewCache(maxBytes: Int = 32 * 1024 * 1024, encodedMaxBytes: I
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
     }
 }
+
+private fun previewBudget(): Int =
+    (Runtime.getRuntime().maxMemory() / 8).coerceIn(3L * 1024 * 1024, 32L * 1024 * 1024).toInt()

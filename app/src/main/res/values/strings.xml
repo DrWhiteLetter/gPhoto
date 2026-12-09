@@ -33,7 +33,6 @@
     <string name="cancel_sign_in">Cancel sign-in</string>
     <string name="approve">Request or check photo access</string>
     <string name="export">Save original</string>
-    <string name="exporting">Saving the original…</string>
     <string name="cancel_export">Cancel download</string>
     <string name="export_done">Original saved to the selected folder.</string>
     <string name="error_sign_in">Apple rejected the sign-in. Check your account and password.</string>
@@ -105,4 +104,5 @@
         <item quantity="one">Move %1$d item to Recently Deleted? It will disappear from iCloud Photos on your other devices too.</item>
         <item quantity="other">Move %1$d items to Recently Deleted? They will disappear from iCloud Photos on your other devices too.</item>
     </plurals>
+    <string name="export_interrupted">The export was interrupted. Open the photo and start the export again.</string>
 </resources>

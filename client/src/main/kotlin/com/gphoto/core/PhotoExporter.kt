@@ -25,11 +25,12 @@ class PhotoExporter(private val staging: File) {
             val file = File.createTempFile("photo-", ".part", staging)
             var target: ExportTarget? = null
             var committed = false
+            var failure: Exception? = null
             try {
-                file.outputStream().use { library.download(photo, it) }
+                file.outputStream().buffered(64 * 1024).use { library.download(photo, it) }
                 ensureActive()
                 target = createTarget()
-                target.open().use { output ->
+                target.open().buffered(64 * 1024).use { output ->
                     file.inputStream().use { input ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
@@ -42,9 +43,19 @@ class PhotoExporter(private val staging: File) {
                 }
                 ensureActive()
                 committed = true
+            } catch (error: Exception) {
+                failure = error
+                throw error
             } finally {
                 file.delete()
-                if (!committed) target?.remove()
+                if (!committed && target != null) {
+                    try {
+                        target.remove()
+                    } catch (cleanup: Exception) {
+                        val original = failure ?: throw cleanup
+                        if (original !== cleanup) original.addSuppressed(cleanup)
+                    }
+                }
             }
         }
 }

@@ -5,7 +5,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -86,9 +88,46 @@ class PreviewCacheTest {
         val library = DemoLibrary { context.resources.openRawResource(R.raw.demo_video) }
         val clip = library.page(18).photos.single()
         assertTrue(clip.isVideo)
-        val frame = requireNotNull(PreviewCache().load(library, clip, PreviewSize.Thumbnail))
+        val frame = requireNotNull(PreviewCache(context.cacheDir).load(library, clip, PreviewSize.Thumbnail))
         assertTrue(frame.width > 0 && frame.width <= 320)
         assertTrue(frame.height > 0 && frame.height < frame.width)
+    }
+
+    @Test
+    fun duplicateRequestsShareAFlightAndRemovingOnePhotoKeepsOtherFlightsAlive() = runBlocking {
+        val demo = DemoLibrary()
+        val (removed, retained) = demo.page(0).photos
+        val removedStarted = CompletableDeferred<Unit>()
+        val retainedStarted = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val retainedLoads = AtomicInteger()
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray? {
+                if (photo === removed) {
+                    removedStarted.complete(Unit)
+                } else {
+                    retainedLoads.incrementAndGet()
+                    retainedStarted.complete(Unit)
+                }
+                finish.await()
+                return demo.preview(photo, size)
+            }
+        }
+        val cache = PreviewCache()
+        val size = PreviewSize.Thumbnail
+        val removedRequest = async { cache.load(library, removed, size) }
+        val first = async { cache.load(library, retained, size) }
+        removedStarted.await()
+        retainedStarted.await()
+        val second = async(start = CoroutineStart.UNDISPATCHED) { cache.load(library, retained, size) }
+        cache.remove(library, removed)
+        finish.complete(Unit)
+
+        assertNull(removedRequest.await())
+        assertNull(cache.cached(library, removed, size))
+        assertNotNull(first.await())
+        assertSame(first.await(), second.await())
+        assertEquals(1, retainedLoads.get())
     }
 
     @Test

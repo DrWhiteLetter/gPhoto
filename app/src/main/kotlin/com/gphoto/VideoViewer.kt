@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,17 +36,26 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun VideoViewer(library: PhotoLibrary, previews: PreviewCache, photo: Photo, active: Boolean) {
-    var play by remember(photo, active) { mutableStateOf(false) }
+internal fun VideoViewer(
+    library: PhotoLibrary,
+    previews: PreviewCache,
+    photo: Photo,
+    current: Boolean,
+    allowPlayback: Boolean,
+) {
+    var requested by rememberSaveable(photo.id) { mutableStateOf(false) }
+    if (!current) {
+        LaunchedEffect(photo) { requested = false }
+    }
     val videos = library as? VideoLibrary
-    if (play && videos != null && active) {
-        LoadVideo(videos, photo)
+    if (requested && videos != null && current) {
+        LoadVideo(videos, photo, allowPlayback)
         return
     }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Preview(previews, library, photo, PreviewSize.Detail)
-        if (videos != null && active) {
-            FilledTonalIconButton(onClick = { play = true }, modifier = Modifier.size(60.dp)) {
+        if (videos != null && current && allowPlayback) {
+            FilledTonalIconButton(onClick = { requested = true }, modifier = Modifier.size(60.dp)) {
                 Icon(Icons.Filled.PlayArrow, contentDescription = stringResource(R.string.video_play))
             }
         }
@@ -53,7 +63,9 @@ internal fun VideoViewer(library: PhotoLibrary, previews: PreviewCache, photo: P
 }
 
 @Composable
-private fun LoadVideo(library: VideoLibrary, photo: Photo) {
+private fun LoadVideo(library: VideoLibrary, photo: Photo, allowPlayback: Boolean) {
+    var position by rememberSaveable(photo.id) { mutableIntStateOf(0) }
+    var shouldPlay by rememberSaveable(photo.id) { mutableStateOf(true) }
     val cache = LocalContext.current.cacheDir
     var playback by remember(photo) { mutableStateOf<File?>(null) }
     var problem by remember(photo) { mutableStateOf<Int?>(null) }
@@ -65,7 +77,7 @@ private fun LoadVideo(library: VideoLibrary, photo: Photo) {
             val available = withContext(Dispatchers.IO) {
                 val staging = File.createTempFile("gphoto-playback-", ".mp4", cache)
                 file = staging
-                staging.outputStream().use { library.video(photo, VideoPurpose.Playback, it) }
+                staging.outputStream().buffered().use { library.video(photo, VideoPurpose.Playback, it) }
             }
             if (available) {
                 playback = file
@@ -86,7 +98,11 @@ private fun LoadVideo(library: VideoLibrary, photo: Photo) {
 
     val loaded = playback
     when {
-        loaded != null -> LocalVideo(loaded)
+        loaded != null -> LocalVideo(
+            loaded, allowPlayback, position, shouldPlay,
+            onPosition = { position = it },
+            onPlayRequest = { shouldPlay = it },
+        )
         problem != null -> Text(stringResource(requireNotNull(problem)), Modifier.padding(12.dp))
         feedback != null -> FeedbackCard(requireNotNull(feedback))
         else -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -97,8 +113,20 @@ private fun LoadVideo(library: VideoLibrary, photo: Photo) {
 }
 
 @Composable
-private fun LocalVideo(file: File) {
+private fun LocalVideo(
+    file: File,
+    allowPlayback: Boolean,
+    position: Int,
+    shouldPlay: Boolean,
+    onPosition: (Int) -> Unit,
+    onPlayRequest: (Boolean) -> Unit,
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+    val canPlay = allowPlayback && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    val latestPosition by rememberUpdatedState(position)
+    val savePosition by rememberUpdatedState(onPosition)
+    val requestPlay by rememberUpdatedState(onPlayRequest)
     var view by remember(file) { mutableStateOf<PlaybackView?>(null) }
     var aspect by remember(file) { mutableFloatStateOf(16f / 9f) }
     var prepared by remember(file) { mutableStateOf(false) }
@@ -106,10 +134,16 @@ private fun LocalVideo(file: File) {
     var failed by remember(file) { mutableStateOf(false) }
     DisposableEffect(lifecycle, view) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) view?.setPlaying(false)
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                view?.setPlaying(false)
+                view?.position()?.let(savePosition)
+            }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(view, prepared, canPlay, shouldPlay) {
+        if (prepared) view?.setPlaying(canPlay && shouldPlay)
     }
     if (failed) {
         Text(stringResource(R.string.video_decode_failed), Modifier.padding(12.dp))
@@ -127,9 +161,18 @@ private fun LocalVideo(file: File) {
                     onReady = { width, height ->
                         aspect = (width.toFloat() / height).coerceIn(0.1f, 10f)
                         prepared = true
-                        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) view?.setPlaying(true)
+                        view?.seekTo(latestPosition)
                     },
                     onPlaying = { playing = it },
+                    onCompletion = {
+                        savePosition(0)
+                        requestPlay(false)
+                    },
+                    onSurfaceLost = { previousPosition ->
+                        previousPosition?.let(savePosition)
+                        prepared = false
+                        playing = false
+                    },
                     onError = { failed = true },
                 ).also { view = it }
             },
@@ -140,7 +183,8 @@ private fun LocalVideo(file: File) {
         )
         if (prepared) {
             FilledTonalIconButton(
-                onClick = { view?.setPlaying(!playing) },
+                onClick = { requestPlay(!shouldPlay) },
+                enabled = canPlay,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp),
             ) {
                 if (playing) {
@@ -160,11 +204,14 @@ private class PlaybackView(
     private val file: File,
     private val onReady: (Int, Int) -> Unit,
     private val onPlaying: (Boolean) -> Unit,
+    private val onCompletion: () -> Unit,
+    private val onSurfaceLost: (Int?) -> Unit,
     private val onError: () -> Unit,
 ) : TextureView(context), TextureView.SurfaceTextureListener {
     private var decoder: MediaPlayer? = null
     private var surface: Surface? = null
     private var ready = false
+    private var completed = false
 
     init {
         surfaceTextureListener = this
@@ -180,7 +227,11 @@ private class PlaybackView(
                 ready = true
                 onReady(it.videoWidth.coerceAtLeast(1), it.videoHeight.coerceAtLeast(1))
             }
-            player.setOnCompletionListener { onPlaying(false) }
+            player.setOnCompletionListener {
+                completed = true
+                onPlaying(false)
+                onCompletion()
+            }
             player.setOnErrorListener { _, _, _ ->
                 onError()
                 true
@@ -196,15 +247,30 @@ private class PlaybackView(
     fun setPlaying(play: Boolean) {
         val player = decoder?.takeIf { ready } ?: return
         try {
-            if (play) player.start() else if (player.isPlaying) player.pause()
+            if (play) {
+                completed = false
+                player.start()
+            } else if (player.isPlaying) {
+                player.pause()
+            }
             onPlaying(play)
         } catch (_: IllegalStateException) {
             onError()
         }
     }
 
+    fun position(): Int? = decoder?.takeIf { ready }?.let {
+        if (completed) 0 else runCatching { it.currentPosition }.getOrNull()
+    }
+
+    fun seekTo(position: Int) {
+        if (position > 0) decoder?.takeIf { ready }?.seekTo(position.toLong(), MediaPlayer.SEEK_CLOSEST)
+    }
+
     fun release() {
+        if (decoder != null) onSurfaceLost(position())
         ready = false
+        completed = false
         decoder?.release()
         decoder = null
         surface?.release()

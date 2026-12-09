@@ -33,7 +33,6 @@
     <string name="cancel_sign_in">Anmeldung abbrechen</string>
     <string name="approve">Fotozugriff anfordern oder prüfen</string>
     <string name="export">Original speichern</string>
-    <string name="exporting">Das Original wird gespeichert …</string>
     <string name="cancel_export">Download abbrechen</string>
     <string name="export_done">Original im gewählten Ordner gespeichert.</string>
     <string name="error_sign_in">Apple hat die Anmeldung abgelehnt. Prüfe deinen Account und dein Passwort.</string>
@@ -105,4 +104,5 @@
         <item quantity="one">%1$d Objekt nach „Zuletzt gelöscht“ verschieben? Es verschwindet auch auf deinen anderen Geräten aus iCloud-Fotos.</item>
         <item quantity="other">%1$d Objekte nach „Zuletzt gelöscht“ verschieben? Sie verschwinden auch auf deinen anderen Geräten aus iCloud-Fotos.</item>
     </plurals>
+    <string name="export_interrupted">Der Export wurde unterbrochen. Öffne das Foto und starte den Export erneut.</string>
 </resources>

@@ -235,7 +235,7 @@ class AppleProtocolTest {
                 assertEquals("/alpha/original", server.recorded().path)
                 assertTrue(staging.listFiles().orEmpty().isEmpty())
 
-                server.enqueue(MockResponse().setBody("x".repeat(262144)).throttleBody(1024, 600, TimeUnit.MILLISECONDS))
+                server.enqueue(MockResponse().setBody("x".repeat(262144)).throttleBody(32 * 1024, 600, TimeUnit.MILLISECONDS))
                 val job = launch { exporter.export(library, photo) { error("Opened export target early") } }
                 assertEquals("/alpha/original", withContext(Dispatchers.IO) { server.recorded() }.path)
                 withTimeout(5_000) {
@@ -276,6 +276,19 @@ class AppleProtocolTest {
                         }
                     }
                 }
+                server.enqueue(MockResponse().setBody("original"))
+                val writeFailure = IOException("provider write")
+                val cleanupFailure = IOException("provider delete")
+                val failure = assertFailsWith<IOException> {
+                    exporter.export(library, photo) {
+                        object : ExportTarget {
+                            override fun open(): OutputStream = throw writeFailure
+                            override fun remove(): Unit = throw cleanupFailure
+                        }
+                    }
+                }
+                assertEquals(writeFailure.message, failure.message)
+                assertEquals(listOf(cleanupFailure), writeFailure.suppressed.toList())
                 assertFalse(destination.exists())
                 assertTrue(staging.listFiles().orEmpty().isEmpty())
                 server.enqueue(MockResponse().setBody("original"))
@@ -389,6 +402,56 @@ class AppleProtocolTest {
             val records = JsonParser.parseString(lookup.body.readUtf8()).asJsonObject["records"].asJsonArray
             assertEquals(listOf("alpha", "m-alpha"), records.map { it.asJsonObject["recordName"].asString })
             repeat(2) { assertEquals("/alpha-fresh/thumb", server.recorded().path) }
+        }
+    }
+
+    @Test
+    fun `link lookup invalidates stale photo approval or an expired session`() = runBlocking {
+        for ((status, reason) in listOf(423 to FailureReason.ApprovalRequired, 421 to FailureReason.Reauthenticate)) {
+            MockWebServer().use { server ->
+                val store = MemoryStore()
+                val library = server.restoredLibrary(store)
+                server.enqueue(json("{}"))
+                server.enqueue(server.records("alpha"))
+                val photo = library.page(0).photos.single()
+                repeat(2) { server.recorded() }
+                repeat(2) { server.enqueue(MockResponse().setResponseCode(403)) }
+                server.enqueue(MockResponse().setResponseCode(status))
+                assertEquals(reason, assertFailsWith<AppleFailure> { library.preview(photo, PreviewSize.Thumbnail) }.reason)
+                repeat(3) { server.recorded() }
+                if (reason == FailureReason.ApprovalRequired) {
+                    server.enqueue(json("{}"))
+                    server.enqueue(server.records("beta"))
+                    assertEquals("beta", library.page(30).photos.single().id)
+                    assertTrue(server.recorded().requestUrl?.encodedPath.orEmpty().endsWith("/requestWebAccessState"))
+                    server.recorded()
+                } else {
+                    assertEquals(SessionState.ReauthenticationRequired, server.client(store).restore())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a pending photo page does not block CDN previews`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("{}"))
+            server.enqueue(server.records("alpha"))
+            val photo = library.page(0).photos.single()
+            repeat(2) { server.recorded() }
+            server.enqueue(server.records("beta").setBodyDelay(4, TimeUnit.SECONDS))
+            val nextPage = async { library.page(30) }
+            try {
+                assertTrue(withContext(Dispatchers.IO) { server.recorded() }
+                    .requestUrl?.encodedPath.orEmpty().endsWith("/records/query"))
+                server.enqueue(json("thumbnail"))
+                assertContentEquals("thumbnail".encodeToByteArray(), withTimeout(3_000) {
+                    library.preview(photo, PreviewSize.Thumbnail)
+                })
+            } finally {
+                nextPage.cancelAndJoin()
+            }
         }
     }
 

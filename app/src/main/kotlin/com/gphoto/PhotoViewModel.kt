@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -80,16 +81,19 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     private val exporter = PhotoExporter(File(application.cacheDir, "photo-export"))
     private val mutable = MutableStateFlow(PhotoState())
     val state = mutable.asStateFlow()
-    val previews = PreviewCache()
+    val previews = PreviewCache(application.cacheDir, viewModelScope)
     val library: PhotoLibrary get() = if (mutable.value.screen == Screen.Demo) demo else cloud
     val trash: PhotoTrash get() = if (mutable.value.screen == Screen.Demo) demo else cloud
     private var operation: Job? = null
 
+    private val startupTime = System.currentTimeMillis()
     private val stageCleanup = viewModelScope.async(Dispatchers.IO) {
         exporter.discardAbandonedStages()
         shareStore.prune()
-        application.cacheDir.listFiles { file -> file.name.startsWith("gphoto-playback-") }
-            ?.forEach { it.delete() }
+        application.cacheDir.listFiles { file ->
+            (file.name.startsWith("gphoto-playback-") || file.name.startsWith("gphoto-poster-")) &&
+                file.lastModified() < startupTime
+        }?.forEach { it.delete() }
     }
 
     init { restore() }
@@ -181,8 +185,11 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     private suspend fun loadPage() {
         val previous = state.value.page
         val cursor = previous.nextCursor ?: return
-        val page = library.page(cursor)
-        val next = previous.append(page.copy(nextCursor = page.nextCursor?.takeIf { it > cursor }))
+        val source = library
+        val next = withContext(Dispatchers.IO) {
+            val page = source.page(cursor)
+            previous.append(page.copy(nextCursor = page.nextCursor?.takeIf { it > cursor }))
+        }
         mutable.value = state.value.copy(
             page = next,
             autoFillAllowed = next.photos.size > previous.photos.size,
@@ -196,14 +203,17 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun approve() = work(Action.Approval) {
-        cloud.requestPhotoAccess()
+        withContext(Dispatchers.IO) { cloud.requestPhotoAccess() }
         loadPage()
     }
 
     fun signOut() = work(Action.SignOut) {
-        withContext(Dispatchers.IO) { account.logout() }
-        previews.clear()
-        mutable.value = PhotoState()
+        try {
+            withContext(Dispatchers.IO) { account.logout() }
+        } finally {
+            previews.clear()
+            mutable.value = PhotoState()
+        }
     }
 
     fun select(photo: Photo?) {
@@ -261,7 +271,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
             val source = library
             val target = trash
             for (photo in photos) {
-                target.moveToTrash(photo)
+                withContext(Dispatchers.IO) { target.moveToTrash(photo) }
                 previews.remove(source, photo)
                 mutable.value = state.value.run {
                     copy(
@@ -284,7 +294,15 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun saveTo(tree: Uri?) {
-        val photo = state.value.pendingExport ?: return
+        val photo = state.value.pendingExport
+        if (photo == null) {
+            if (tree != null) {
+                Toast.makeText(
+                    getApplication<Application>(), R.string.export_interrupted, Toast.LENGTH_LONG,
+                ).show()
+            }
+            return
+        }
         mutable.value = state.value.copy(pendingExport = null)
         if (tree == null) return
         val source = library
@@ -335,11 +353,16 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private fun safeName(name: String): String {
-        val clean = name.replace(Regex("""[\p{Cntrl}\p{Cf}/\\]"""), "_").trim().trimStart('.')
+        val clean = name.replace(unsafeFilenameCharacters, "_").trim().trimStart('.')
         if (clean.isBlank()) return getApplication<Application>().getString(R.string.fallback_filename)
         if (clean.encodeToByteArray().size <= 240) return clean
-        val extension = clean.substringAfterLast('.', "").takeIf { it != clean && it.matches(Regex("[a-zA-Z0-9]{1,16}")) }
+        val extension = clean.substringAfterLast('.', "").takeIf { it != clean && it.matches(filenameExtension) }
         val stem = extension?.let { clean.removeSuffix(".$it") } ?: clean
         return stem.take(55).trimEnd().trimEnd('.') + extension?.let { ".$it" }.orEmpty()
+    }
+
+    private companion object {
+        val unsafeFilenameCharacters = Regex("""[\p{Cntrl}\p{Cf}/\\]""")
+        val filenameExtension = Regex("[a-zA-Z0-9]{1,16}")
     }
 }

@@ -143,8 +143,12 @@ internal fun PhotoViewer(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (shown.isVideo) {
-                            VideoViewer(library, previews, shown, index == pager.settledPage &&
-                                !pager.isScrollInProgress && !infoOpen && navigationEnabled)
+                            VideoViewer(
+                                library, previews, shown,
+                                current = index == pager.settledPage,
+                                allowPlayback = !pager.isScrollInProgress && !infoOpen &&
+                                    trashCandidate == null && navigationEnabled,
+                            )
                         } else {
                             Preview(previews, library, shown, PreviewSize.Detail, zoom = zoom.takeIf { current })
                         }
@@ -355,8 +359,8 @@ private fun photoTitle(photo: Photo) = photo.filename ?: stringResource(R.string
 @Composable
 private fun captureDate(photo: Photo, style: FormatStyle): String? {
     val locale = LocalConfiguration.current.locales[0]
-    return photo.metadata.capturedAt?.let {
+    val formatter = remember(style, locale) {
         DateTimeFormatter.ofLocalizedDateTime(style, FormatStyle.SHORT).withLocale(locale)
-            .format(it.atZone(ZoneId.systemDefault()))
     }
+    return photo.metadata.capturedAt?.let { formatter.format(it.atZone(ZoneId.systemDefault())) }
 }

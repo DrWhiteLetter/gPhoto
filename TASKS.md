@@ -1,6 +1,6 @@
 # gPhoto – Aufgaben und Prüfstand
 
-Stand 8. Dezember 2026.
+Stand 9. Dezember 2026.
 
 - [x] Schwesterprojekt und Fotos-Dienst sichten, Eigenständigkeit und Abnahme planen.
 - [x] Kotlin-/Compose-App als `com.gphoto` bauen. Eigene lokale Debug-Signatur und eigener Keystore-geschützter Sitzungsspeicher.
@@ -54,6 +54,14 @@ Langes Drücken startet die Auswahl. Der Android-Teiledialog erhält die Origina
 ## Automatisches Nachladen beim Einstieg in 0.1.9
 
 Wenn die geladenen Fotos vollständig in den sichtbaren Bereich passen, lädt gPhoto beim Öffnen der Mediathek eine weitere Seite. Das Nachladen pausiert, sobald das Raster über den sichtbaren Bereich hinausreicht oder eine Seite keine neuen Objekte liefert. Auf dem Testemulator lud die Demo bei voller Höhe alle 19 Objekte direkt. Im verkleinerten Fenster blieb sie bei 18 Objekten, weil der Ausschnitt bereits gefüllt war.
+
+## Stabilitätsprüfung in 0.1.10
+
+- Abrufe, Dienstfreigaben und Papierkorbzugriffe laufen außerhalb des UI-Threads. Bei gültigem Medienlink kann der CDN-Transfer parallel zu einem laufenden Seitenabruf starten. Ein fehlgeschlagener Link-Refresh kann die Foto-Freigabe oder Sitzung zurücksetzen.
+- Miniaturen und Detailbilder haben getrennte, heapabhängige Cache-Budgets. Gleichzeitige Vorschauanforderungen teilen sich einen Abruf. Beim Verschieben in den Papierkorb wird nur der zugehörige Cache-Eintrag entfernt. Video-Standbilder entstehen aus einer temporären Datei und werden direkt als Bitmap verwendet.
+- Im separaten Emulator behielt der pausierte Demo-Clip seine temporäre Datei bei Fotoinfo und Hintergrundwechsel. Beim Verlassen der Bildansicht wurde sie entfernt. Beim Wechsel ins Querformat blieb der Clip pausiert. 21 JVM-Tests und 14 Android-Instrumentierungstests bestanden.
+- Mehrfach-Teilen bereitet bis zu zwei Originale gleichzeitig vor. Der Export bewahrt bei fehlgeschlagener Bereinigung den ursprünglichen Fehler. Ist ein Export nach einem Prozessneustart nicht mehr verfügbar, zeigt die App beim Zurückkehren aus der Ordnerauswahl einen lokalisierten Hinweis.
+- Für dauerhafte Vorschauen bleibt die Trennung nach Konto und der Umgang mit abgelaufenen Freigaben offen. Die weitergehende Compose- und Paginierungsoptimierung bleibt eine Aufgabe für Messungen an einer großen Testmediathek. Gleichzeitige Apple-Metadatenaufrufe und Änderungen am Sitzungskontext bleiben durch dieselbe Sperre geschützt. Der R8-Release-Build steht noch aus.
 
 ## Noch ausstehende Abnahme
 

@@ -50,7 +50,7 @@ class AppleClient internal constructor(
     private val authHeaders = mutableMapOf<String, String>()
     private var frame = ""
     private var pending: Pending? = null
-    private var services: Services? = null
+    @Volatile private var services: Services? = null
 
     override suspend fun login(username: String, password: CharArray): TwoFactorChallenge? = try {
         mutex.withLock {
@@ -200,8 +200,7 @@ class AppleClient internal constructor(
         PhotoQuery(current, result)
     }
 
-    internal suspend fun lookupMedia(session: Services, query: Map<String, Any>): JsonObject = mutex.withLock {
-        if (session !== services) throw AppleFailure(FailureReason.Reauthenticate, phase = ApplePhase.Media)
+    internal suspend fun lookupMedia(session: Services, query: Map<String, Any>): JsonObject = withPhotoService(expectedSession = session) {
         if (!photoAuthorized) throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
         request(requireNotNull(session.photos), PHOTO_LOOKUP, "POST", query,
             session.parameters() + ("remapEnums" to "true"), photos = true).objectBody()
@@ -223,7 +222,13 @@ class AppleClient internal constructor(
         }
     }
 
-    private suspend fun <T> withPhotoService(action: suspend (Services) -> T): T = mutex.withLock {
+    private suspend fun <T> withPhotoService(
+        expectedSession: Services? = null,
+        action: suspend (Services) -> T,
+    ): T = mutex.withLock {
+        if (expectedSession != null && expectedSession !== services) {
+            throw AppleFailure(FailureReason.Reauthenticate, phase = ApplePhase.Media)
+        }
         try {
             action(requirePhotosService())
         } catch (failure: AppleFailure) {
@@ -238,10 +243,8 @@ class AppleClient internal constructor(
     internal suspend fun <T> readMedia(
         session: Services, url: String, read: (okhttp3.ResponseBody) -> T,
     ): T {
-        val request = mutex.withLock {
-            if (session !== services) throw AppleFailure(FailureReason.Reauthenticate, phase = ApplePhase.Media)
-            Request.Builder().url(checkedUrl(url, content = true)).build()
-        }
+        if (session !== services) throw AppleFailure(FailureReason.Reauthenticate, phase = ApplePhase.Media)
+        val request = Request.Builder().url(checkedUrl(url, content = true)).build()
         return network(ApplePhase.Media) {
             contentClient.newCall(request).readResponse { response ->
                 when (response.code) {
@@ -450,13 +453,19 @@ class AppleClient internal constructor(
         store.save(gson.toJson(mapOf("version" to 1, "cookies" to cookies.snapshot(), "clientId" to current.clientId)))
 
     private fun expire() {
-        store.save(gson.toJson(mapOf("version" to 1, "reauth" to true)))
-        clearMemory()
+        try {
+            store.save(gson.toJson(mapOf("version" to 1, "reauth" to true)))
+        } finally {
+            clearMemory()
+        }
     }
 
     private fun reset() {
-        store.clear()
-        clearMemory()
+        try {
+            store.clear()
+        } finally {
+            clearMemory()
+        }
     }
 
     private fun clearMemory() {
