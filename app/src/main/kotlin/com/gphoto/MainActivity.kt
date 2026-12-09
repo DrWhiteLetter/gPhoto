@@ -404,7 +404,7 @@ private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGri
             current.page.nextCursor?.takeIf {
                 count > 0 && current.autoFillAllowed && current.busy == null && current.feedback == null &&
                     current.marked.isEmpty() && gridState.firstVisibleItemIndex == 0 &&
-                    layout.totalItemsCount == count + 1 &&
+                    gridState.firstVisibleItemScrollOffset == 0 && layout.totalItemsCount == count + 1 &&
                     layout.visibleItemsInfo.any { item ->
                         item.index == count - 1 && item.offset.y + item.size.height <= layout.viewportEndOffset
                     }
