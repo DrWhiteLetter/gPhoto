@@ -70,6 +70,10 @@ Wenn die geladenen Fotos vollständig in den sichtbaren Bereich passen, lädt gP
 - [x] In der Android-Instrumentierung unveränderte JPEG-Bytes, abgewiesene PNG-Daten und Bereinigung bei Fehlern prüfen. 24 JVM-Tests und 16 Android-Tests bestanden. Im Emulator erschien gPhoto beim Teilen eines synthetischen JPEGs aus Google Fotos und öffnete die Importbestätigung.
 - [ ] Live mit einem separat freigegebenen Apple-Testkonto und synthetischen JPEGs prüfen. Dabei den Upload aus Google Fotos, das Erscheinen der Bilder in der persönlichen Mediathek und den Duplikatfall bestätigen.
 
+## Zurückscrollen in großen Mediatheken in 0.1.12
+
+Miniaturen und Video-Standbilder bleiben für die laufende Mediathek im privaten App-Cache, auch wenn der Arbeitsspeicher dafür voll ist. Beim Abmelden oder Aktualisieren verwirft gPhoto den Dateiindex und räumt die Miniaturen auf. Ein Android-Test lädt 400 synthetische Einträge und liest sie anschließend in umgekehrter Reihenfolge ohne weitere Quellabrufe. Weitere Tests prüfen Verdrängung bei erreichtem Dateibudget, beschädigte Dateien und gezieltes Entfernen. Alle 18 Android-Instrumentierungstests bestanden.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

@@ -105,12 +105,17 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         shareStore.prune()
         application.cacheDir.listFiles { file ->
             (file.name.startsWith("gphoto-playback-") || file.name.startsWith("gphoto-poster-") ||
-                file.name.startsWith("gphoto-upload-")) &&
+                file.name.startsWith("gphoto-upload-") || file.name.startsWith(PreviewCache.THUMBNAIL_PREFIX)) &&
                 file.lastModified() < processStartedAt
         }?.forEach { it.delete() }
     }
 
     init { restore() }
+
+    override fun onCleared() {
+        previews.clear()
+        super.onCleared()
+    }
 
     fun restore() = work(Action.Restore) {
         val result = withContext(Dispatchers.IO) { account.restore() }

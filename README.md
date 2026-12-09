@@ -26,7 +26,7 @@ Ziehe zwei Finger auf einem geöffneten Foto auseinander oder zusammen, um es zu
 
 In der Bildansicht wechselst du per horizontalem Wisch oder Filmstreifen zum nächsten Foto. Wische auf dem Bild nach oben oder tippe auf das **Info-Symbol**, um die verfügbaren Metadaten zu sehen.
 
-gPhoto hält Vorschaubilder im Arbeitsspeicher. Raster und Detailansicht haben getrennte Budgets, deren Größe sich am verfügbaren App-Heap orientiert. Gleichzeitige Anfragen für dasselbe Bild und dieselbe Vorschaugröße teilen sich einen Abruf. Bei Abmeldung oder Aktualisierung der Mediathek leert gPhoto den Cache. Abgelaufene iCloud-Medienlinks erneuert die App für das jeweilige Objekt.
+gPhoto hält Vorschauen im Arbeitsspeicher. Raster und Detailansicht haben getrennte, heapabhängige Budgets. Miniaturen bleiben zusätzlich im privaten App-Cache, auch wenn sie aus dem Arbeitsspeicher verdrängt wurden. Bei Bedarf liest gPhoto sie lokal. Der Dateicache ist auf 128 MiB und 2.500 Miniaturen begrenzt und gilt für die laufende Mediathek. Abmelden oder Aktualisieren leert den Cache. Abgelaufene iCloud-Medienlinks erneuert die App für das jeweilige Objekt.
 
 Die Videowiedergabe lädt eine verfügbare Rendition bis 160 MiB vorübergehend in den privaten App-Speicher. Android muss den Codec unterstützen. Die Wiedergabe pausiert in der Fotoinfo und im Hintergrund. Beim Verlassen des Videos wird die temporäre Datei aufgeräumt. Die Demo enthält einen synthetischen H.264-Clip.
 

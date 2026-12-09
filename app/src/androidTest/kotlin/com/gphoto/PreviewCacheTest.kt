@@ -5,10 +5,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -80,6 +83,77 @@ class PreviewCacheTest {
         assertNull(cache.cached(library, first, size))
         assertNotNull(cache.load(library, first, size))
         assertEquals(2, requests)
+    }
+
+    @Test
+    fun returningThroughFourHundredThumbnailsDoesNotFetchThemAgain() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "thumbnail-scroll-test-").toFile()
+        val demo = DemoLibrary()
+        val photos = List(400) { Photo("sample-$it", null, "image/jpeg") }
+        val thumbnail = requireNotNull(demo.preview(demo.page(0).photos.first(), PreviewSize.Thumbnail))
+        val requests = AtomicInteger()
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
+                requests.incrementAndGet()
+                return thumbnail
+            }
+        }
+        try {
+            val cache = PreviewCache(directory, maxBytes = 512 * 1024, encodedMaxBytes = thumbnail.size * 5)
+            photos.forEach { assertNotNull(cache.load(library, it, PreviewSize.Thumbnail)) }
+            assertNull(cache.cached(library, photos.first(), PreviewSize.Thumbnail))
+            assertEquals(400, directory.listFiles().orEmpty().size)
+
+            photos.asReversed().forEach { assertNotNull(cache.load(library, it, PreviewSize.Thumbnail)) }
+            assertEquals(400, requests.get())
+            cache.clear()
+            withTimeout(3_000) {
+                while (directory.listFiles().orEmpty().isNotEmpty()) delay(10)
+            }
+            assertNotNull(cache.load(library, photos.first(), PreviewSize.Thumbnail))
+            assertEquals(401, requests.get())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun diskBudgetEvictsOldThumbnailsAndRecoversFromCorruptFiles() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "thumbnail-lru-test-").toFile()
+        val demo = DemoLibrary()
+        val (first, second, third) = demo.page(0).photos
+        val size = PreviewSize.Thumbnail
+        val thumbnail = requireNotNull(demo.preview(first, size))
+        val requests = AtomicInteger()
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
+                requests.incrementAndGet()
+                return thumbnail
+            }
+        }
+        try {
+            val cache = PreviewCache(directory, maxBytes = 1, encodedMaxBytes = 1, diskMaxBytes = thumbnail.size * 2L)
+            assertNotNull(cache.load(library, first, size))
+            val firstFile = directory.listFiles().orEmpty().single()
+            assertNotNull(cache.load(library, second, size))
+            assertNotNull(cache.load(library, first, size))
+            assertNotNull(cache.load(library, third, size))
+            assertEquals(3, requests.get())
+            assertEquals(2, directory.listFiles().orEmpty().size)
+            assertTrue(firstFile.exists())
+
+            firstFile.writeText("corrupt preview")
+            assertNotNull(cache.load(library, first, size))
+            assertFalse(firstFile.exists())
+            assertEquals(4, requests.get())
+            cache.remove(library, first)
+            assertNotNull(cache.load(library, first, size))
+            assertEquals(5, requests.get())
+        } finally {
+            directory.deleteRecursively()
+        }
     }
 
     @Test
