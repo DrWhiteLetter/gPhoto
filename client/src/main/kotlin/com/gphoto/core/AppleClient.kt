@@ -5,7 +5,9 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.Strictness
+import java.io.File
 import java.io.IOException
+import java.time.ZonedDateTime
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -23,6 +25,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.RequestBody
 import okio.BufferedSink
+import okio.source
 
 class AppleClient internal constructor(
     private val store: SessionStore,
@@ -31,7 +34,9 @@ class AppleClient internal constructor(
 ) : AccountSession {
     constructor(store: SessionStore) : this(store, Endpoints.production, defaultTransport())
 
-    internal class Services(val accountId: String, val photos: HttpUrl?, val clientId: String)
+    internal class Services(
+        val accountId: String, val photos: HttpUrl?, val clientId: String, val photoUploads: HttpUrl?,
+    )
     private var photoAuthorized = false
     private class Pending(val challenge: TwoFactorChallenge, var selectedPhone: String? = null, var sent: Boolean = false)
     private class Reply(val status: Int, val headers: Headers, val body: String, val phase: ApplePhase) {
@@ -47,6 +52,7 @@ class AppleClient internal constructor(
     private val api = transport.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).cookieJar(cookies).build()
     private val contentClient = api.newBuilder().cookieJar(CookieJar.NO_COOKIES)
         .callTimeout(0, TimeUnit.MILLISECONDS).build()
+    private val uploadClient = contentClient.newBuilder().callTimeout(5, TimeUnit.MINUTES).build()
     private val authHeaders = mutableMapOf<String, String>()
     private var frame = ""
     private var pending: Pending? = null
@@ -186,18 +192,94 @@ class AppleClient internal constructor(
     }
 
     internal suspend fun queryPhotos(query: Map<String, Any>): PhotoQuery = withPhotoService { current ->
-        if (!photoAuthorized) {
-            val state = webAccessState(current)
-            if (state.flag("isICDRSDisabled")) {
-                throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
-            }
-            photoAuthorized = true
-        }
+        ensurePhotoAuthorization(current)
         val result = request(requireNotNull(current.photos), PHOTO_QUERY, "POST", query,
             current.parameters() + mapOf("remapEnums" to "true", "getCurrentSyncToken" to "true"),
             photos = true).objectBody()
         saveSession(current)
         PhotoQuery(current, result)
+    }
+
+    private suspend fun ensurePhotoAuthorization(current: Services) {
+        if (photoAuthorized) return
+        val state = webAccessState(current)
+        if (state.flag("isICDRSDisabled")) {
+            throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
+        }
+        photoAuthorized = true
+    }
+
+    // The private-library upload is a reservation, a raw transfer, and a register request.
+    internal suspend fun uploadJpeg(file: File, filename: String): UploadReceipt = withPhotoService { current ->
+        val host = current.photoUploads ?: throw AppleFailure(FailureReason.UploadUnavailable, phase = ApplePhase.Upload)
+        ensurePhotoAuthorization(current)
+        val size = file.length()
+        require(file.isFile && size in 1..MAX_JPEG_UPLOAD_BYTES)
+        val key = UUID.randomUUID().toString()
+        val params = current.parameters() + mapOf("remapEnums" to "true", "getCurrentSyncToken" to "true")
+        val reservation = request(host, "/photosupload/createUploadUrl", "POST",
+            mapOf("zoneName" to "PrimarySync", "assets" to mapOf(key to size)), params,
+            phaseOverride = ApplePhase.Upload).objectBody()
+        val rawUrl = reservation.child("uploadUrls")?.optionalString(key).orEmpty()
+        val target = try {
+            checkedUrl(rawUrl, content = true)
+        } catch (_: AppleFailure) {
+            throw AppleFailure(FailureReason.InvalidResponse, phase = ApplePhase.Upload)
+        }
+        val payload = object : RequestBody() {
+            override fun contentType() = null
+            override fun contentLength() = size
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) {
+                file.source().use { sink.writeAll(it) }
+            }
+        }
+        val transferred = network(ApplePhase.Upload) {
+            uploadClient.newCall(Request.Builder().url(target).post(payload).build()).readResponse {
+                it.toReply(it.isSuccessful, ApplePhase.Upload)
+            }
+        }
+        if (transferred.status in setOf(401, 403, 421, 423)) {
+            throw AppleFailure(FailureReason.UploadRejected, transferred.status, ApplePhase.Upload)
+        }
+        val receipt = transferred.objectBody().child("singleFile")?.takeUnless { it.size() == 0 }
+            ?: throw AppleFailure(FailureReason.InvalidResponse, phase = ApplePhase.Upload)
+        val now = ZonedDateTime.now()
+        val registration = mapOf(
+            "zoneName" to "PrimarySync",
+            "files" to listOf(mapOf(
+                "fileName" to filename,
+                "lastModDate" to file.lastModified(),
+                "timeZoneOffset" to -now.offset.totalSeconds / 60,
+                "singleFileUploadRequest" to receipt,
+            )),
+            "localTimeZoneId" to now.zone.id,
+            "importGroup" to key,
+        )
+        try {
+            val reply = request(host, "/photosupload/putAsset", "POST", registration, params,
+                phaseOverride = ApplePhase.Upload)
+            reply.requireSuccess()
+            val records = reply.json().takeIf(JsonElement::isJsonArray)?.asJsonArray
+            val record = records?.singleOrNull()?.takeIf(JsonElement::isJsonObject)?.asJsonObject
+                ?: throw AppleFailure(FailureReason.InvalidResponse, reply.status, ApplePhase.Upload)
+            val status = record.child("response")?.optionalString("status")?.toIntOrNull()
+            if (status != null && status >= 400 && status != 409) {
+                // Use the per-file status even when the HTTP response itself succeeded.
+                Reply(status, reply.headers, "", ApplePhase.Upload).requireSuccess()
+            }
+            if (record.optionalString("cplMaster").isBlank() || record.optionalString("cplAsset").isBlank()) {
+                throw AppleFailure(FailureReason.InvalidResponse, status ?: reply.status, ApplePhase.Upload)
+            }
+            if (status == 409) UploadReceipt.AlreadyInLibrary else UploadReceipt.Accepted
+        } catch (failure: AppleFailure) {
+            if (failure.reason in setOf(FailureReason.Network, FailureReason.InvalidResponse) ||
+                (failure.httpStatus ?: 0) >= 500
+            ) {
+                throw AppleFailure(FailureReason.UploadUnconfirmed, failure.httpStatus, ApplePhase.Upload)
+            }
+            throw failure
+        }
     }
 
     internal suspend fun lookupMedia(session: Services, query: Map<String, Any>): JsonObject = withPhotoService(expectedSession = session) {
@@ -286,9 +368,16 @@ class AppleClient internal constructor(
     private fun acceptServices(account: JsonObject, clientId: String) {
         if (account.flag("hsaChallengeRequired")) throw AppleFailure(FailureReason.Reauthenticate)
         val id = account.fieldObject("dsInfo").string("dsid")
-        val photo = account.child("webservices")?.child("ckdatabasews")
-        val current = Services(id, photo?.optionalString("url")?.takeIf(String::isNotBlank)?.let { checkedUrl(it) },
-            clientId)
+        val webservices = account.child("webservices")
+        val photo = webservices?.child("ckdatabasews")?.optionalString("url")?.takeIf(String::isNotBlank)
+        val uploads = webservices?.child("photosupload")?.optionalString("url")?.takeIf(String::isNotBlank)?.let {
+            try {
+                checkedUrl(it)
+            } catch (_: AppleFailure) {
+                null
+            }
+        }
+        val current = Services(id, photo?.let { checkedUrl(it) }, clientId, uploads)
         saveSession(current)
         services = current
         photoAuthorized = false
@@ -339,9 +428,9 @@ class AppleClient internal constructor(
 
     private suspend fun request(
         base: HttpUrl, path: String, method: String, data: Any? = null, query: Map<String, String> = emptyMap(),
-        auth: Boolean = false, parseBody: Boolean = true, photos: Boolean = false,
+        auth: Boolean = false, parseBody: Boolean = true, photos: Boolean = false, phaseOverride: ApplePhase? = null,
     ): Reply {
-        val phase = when {
+        val phase = phaseOverride ?: when {
             path == PHOTO_MODIFY -> ApplePhase.Trash
             photos -> ApplePhase.Photos
             path.startsWith("/verify/") -> ApplePhase.Verification
@@ -411,6 +500,9 @@ class AppleClient internal constructor(
     }
 
     private fun Reply.requireSuccess() {
+        if (phase == ApplePhase.Upload && status in listOf(400, 409, 413, 415, 422)) {
+            throw AppleFailure(FailureReason.UploadRejected, status, phase)
+        }
         if (phase == ApplePhase.Trash && status in listOf(400, 409, 412)) {
             throw AppleFailure(FailureReason.TrashRejected, status, phase)
         }
@@ -419,7 +511,7 @@ class AppleClient internal constructor(
             401, 421 -> throw AppleFailure(FailureReason.Reauthenticate, status, phase)
             423 -> throw AppleFailure(FailureReason.ApprovalRequired, status, phase)
             403 -> throw AppleFailure(
-                if (phase in setOf(ApplePhase.Photos, ApplePhase.Approval, ApplePhase.Trash)) FailureReason.PhotoAccessDenied
+                if (phase in setOf(ApplePhase.Photos, ApplePhase.Approval, ApplePhase.Trash, ApplePhase.Upload)) FailureReason.PhotoAccessDenied
                 else FailureReason.SignInRejected, status, phase,
             )
             429, in 500..599 -> throw AppleFailure(FailureReason.ServiceUnavailable, status, phase)

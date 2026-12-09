@@ -63,6 +63,13 @@ Wenn die geladenen Fotos vollständig in den sichtbaren Bereich passen, lädt gP
 - Mehrfach-Teilen bereitet bis zu zwei Originale gleichzeitig vor. Der Export bewahrt bei fehlgeschlagener Bereinigung den ursprünglichen Fehler. Ist ein Export nach einem Prozessneustart nicht mehr verfügbar, zeigt die App beim Zurückkehren aus der Ordnerauswahl einen lokalisierten Hinweis.
 - Für dauerhafte Vorschauen bleibt die Trennung nach Konto und der Umgang mit abgelaufenen Freigaben offen. Die weitergehende Compose- und Paginierungsoptimierung bleibt eine Aufgabe für Messungen an einer großen Testmediathek. Gleichzeitige Apple-Metadatenaufrufe und Änderungen am Sitzungskontext bleiben durch dieselbe Sperre geschützt. Der R8-Release-Build steht noch aus.
 
+## JPEG-Upload in 0.1.11
+
+- [x] Einzelne und mehrere Bilder aus der Android-Teileauswahl empfangen und Upload in die persönliche Mediathek bestätigen lassen.
+- [x] Dienstfreigabe, Reservierung, Übertragung ohne Sitzungscookies, Registrierung, Duplikat und unklare Bestätigung mit HTTP-Mocks abdecken.
+- [x] In der Android-Instrumentierung unveränderte JPEG-Bytes, abgewiesene PNG-Daten und Bereinigung bei Fehlern prüfen. 24 JVM-Tests und 16 Android-Tests bestanden. Im Emulator erschien gPhoto beim Teilen eines synthetischen JPEGs aus Google Fotos und öffnete die Importbestätigung.
+- [ ] Live mit einem separat freigegebenen Apple-Testkonto und synthetischen JPEGs prüfen. Dabei den Upload aus Google Fotos, das Erscheinen der Bilder in der persönlichen Mediathek und den Duplikatfall bestätigen.
+
 ## Noch ausstehende Abnahme
 
 | Prüfung | Voraussetzung | Abnahmekriterien |

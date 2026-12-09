@@ -105,4 +105,31 @@
         <item quantity="other">Move %1$d items to Recently Deleted? They will disappear from iCloud Photos on your other devices too.</item>
     </plurals>
     <string name="export_interrupted">The export was interrupted. Open the photo and start the export again.</string>
+
+    <string name="upload_title">Add to iCloud Photos</string>
+    <string name="upload_confirm">Upload</string>
+    <string name="upload_progress">Uploading photo %1$d of %2$d…</string>
+    <string name="upload_result">Upload results</string>
+    <string name="upload_limits">JPEG only, up to 50 MiB per photo.</string>
+    <string name="upload_sign_in_required">Sign in to your Apple Account to continue. You can review the selection before uploading.</string>
+    <string name="upload_summary">Accepted %1$d · Already in library %2$d · Skipped %3$d</string>
+    <string name="upload_indexing">New photos may take a moment to appear in your library.</string>
+    <string name="upload_refresh">Refresh library</string>
+    <string name="upload_pending">Finish or dismiss the current import before sharing more photos.</string>
+    <string name="upload_too_many">Share up to 20 photos at a time.</string>
+    <string name="upload_invalid_jpeg">Only JPEG photos can be added.</string>
+    <string name="upload_too_large">A photo exceeds the 50 MiB limit.</string>
+    <string name="upload_unreadable">gPhoto could not read or prepare the shared photo. Try sharing it again.</string>
+    <string name="upload_unavailable">Apple did not provide an upload service for this session.</string>
+    <string name="upload_rejected">Apple declined the upload. Check the file format and your iCloud storage.</string>
+    <string name="upload_unconfirmed">Apple did not confirm the upload. Check your iCloud library before trying again.</string>
+    <plurals name="upload_review_count">
+        <item quantity="one">Add %d shared photo to your personal iCloud library?</item>
+        <item quantity="other">Add %d shared photos to your personal iCloud library?</item>
+    </plurals>
+    <plurals name="upload_not_confirmed">
+        <item quantity="one">%d photo has no upload confirmation.</item>
+        <item quantity="other">%d photos have no upload confirmation.</item>
+    </plurals>
+    <string name="close">Close</string>
 </resources>

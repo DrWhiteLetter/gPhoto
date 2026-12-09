@@ -30,12 +30,16 @@ gPhoto hält Vorschaubilder im Arbeitsspeicher. Raster und Detailansicht haben g
 
 Die Videowiedergabe lädt eine verfügbare Rendition bis 160 MiB vorübergehend in den privaten App-Speicher. Android muss den Codec unterstützen. Die Wiedergabe pausiert in der Fotoinfo und im Hintergrund. Beim Verlassen des Videos wird die temporäre Datei aufgeräumt. Die Demo enthält einen synthetischen H.264-Clip.
 
+## Fotos aus Google Fotos hinzufügen
+
+Wähle in Google Fotos bis zu 20 JPEGs und tippe auf **Teilen → gPhoto → Hochladen**. Falls nötig, melde dich zuerst mit deinem Apple Account an. gPhoto lädt erst nach deiner Bestätigung in die persönliche iCloud-Mediathek. Pro Bild sind bis zu 50 MiB möglich. Die JPEG-Dateien werden so übertragen, wie Android sie an gPhoto übergibt. Nach dem Upload kann es einen Moment dauern, bis Apple die Fotos in der Mediathek anzeigt.
+
 ## Android-Tests
 
 Mit einem verbundenen Emulator oder Android-Gerät führt `./gradlew :app:connectedDebugAndroidTest` die Tests für Android Keystore, Demo-Renditionen und den bytegenauen Export aus. Die Tests verwenden ausschließlich lokale Testdaten.
 
 ## Stand des Apple-Zugriffs
 
-Apple-Anmeldung mit SRP und 2FA, Wiederaufnahme der verschlüsselten Sitzung, Fotos-Dienstfreigabe und lesender Zugriff sind mit lokalen HTTP-Mocks geprüft. Der undokumentierte Apple-Fotos-Webdienst bleibt bis zur Live-Abnahme experimentell. Das Verschieben nach „Zuletzt gelöscht“ ist mit HTTP-Mocks geprüft. Bei erweitertem Datenschutz kann Apple eine Bestätigung auf einem vertrauenswürdigen Gerät für den vorübergehenden Zugriff verlangen. Die Abmeldung löscht die lokale Sitzung. [Apple zum iCloud-Webzugriff](https://support.apple.com/de-de/102630)
+Apple-Anmeldung mit SRP und 2FA, Wiederaufnahme der verschlüsselten Sitzung, Fotos-Dienstfreigabe und lesender Zugriff sind mit lokalen HTTP-Mocks geprüft. Der undokumentierte Apple-Fotos-Webdienst bleibt bis zur Live-Abnahme experimentell. Das Verschieben nach „Zuletzt gelöscht“ und der JPEG-Upload sind mit HTTP-Mocks geprüft. Der JPEG-Upload verwendet den undokumentierten Dienst `photosupload`. [PyiCloud-Fotos-Dokumentation](https://pyicloud.readthedocs.io/en/latest/services/photos/) Bei erweitertem Datenschutz kann Apple eine Bestätigung auf einem vertrauenswürdigen Gerät für den vorübergehenden Zugriff verlangen. Die Abmeldung löscht die lokale Sitzung. [Apple zum iCloud-Webzugriff](https://support.apple.com/de-de/102630)
 
 [Umsetzungsplan und Quellen](IMPLEMENTATION_PLAN.md) · [Prüfstatus](TASKS.md) · [Lizenzhinweise](licenses/)

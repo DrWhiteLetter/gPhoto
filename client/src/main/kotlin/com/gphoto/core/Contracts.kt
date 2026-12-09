@@ -1,5 +1,6 @@
 package com.gphoto.core
 
+import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.time.Instant
@@ -42,6 +43,14 @@ interface PhotoTrash {
     fun canMoveToTrash(photo: Photo): Boolean
     suspend fun moveToTrash(photo: Photo)
 }
+
+interface PhotoUpload {
+    suspend fun uploadJpeg(file: File, filename: String): UploadReceipt
+}
+
+enum class UploadReceipt { Accepted, AlreadyInLibrary }
+
+const val MAX_JPEG_UPLOAD_BYTES = 50L * 1024 * 1024
 
 interface PhotoAccess {
     suspend fun requestPhotoAccess()
@@ -88,7 +97,7 @@ data class LibraryPage(
 enum class FailureReason {
     SignInRejected, AccountConfirmation, InvalidCode, Reauthenticate, WebAccess,
     ApprovalRequired, PhotoAccessDenied, ServiceUnavailable, InvalidResponse, Network,
-    TrashRejected, TrashUnconfirmed,
+    TrashRejected, TrashUnconfirmed, UploadUnavailable, UploadRejected, UploadUnconfirmed,
 }
 
 class AppleFailure(
@@ -97,6 +106,6 @@ class AppleFailure(
     val phase: ApplePhase? = null,
 ) : IOException(reason.name)
 
-enum class ApplePhase { Setup, SignIn, Verification, Trust, Restore, Photos, Approval, Media, Trash }
+enum class ApplePhase { Setup, SignIn, Verification, Trust, Restore, Photos, Approval, Media, Trash, Upload }
 
 internal fun invalidResponse(): Nothing = throw AppleFailure(FailureReason.InvalidResponse)

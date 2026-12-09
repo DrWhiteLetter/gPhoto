@@ -494,24 +494,137 @@ class AppleProtocolTest {
         }
     }
 
+    @Test
+    fun `JPEG upload reserves bytes streams without cookies and registers accepted and duplicate files`() = runBlocking {
+        for ((status, expected) in listOf(200 to UploadReceipt.Accepted, 409 to UploadReceipt.AlreadyInLibrary, 503 to null)) {
+            MockWebServer().use { server ->
+                val library = server.restoredLibrary(uploads = true)
+                val file = Files.createTempFile("gphoto-upload-test", ".jpg").toFile()
+                try {
+                    val bytes = byteArrayOf(-1, -40, 0, 7, -1, -39)
+                    file.writeBytes(bytes)
+                    server.enqueue(json("{}"))
+                    val upload = async {
+                        try {
+                            Result.success(library.uploadJpeg(file, "test.jpg"))
+                        } catch (failure: AppleFailure) {
+                            Result.failure(failure)
+                        }
+                    }
+                    assertTrue(withContext(Dispatchers.IO) { server.recorded() }.path.orEmpty().startsWith("/setup/requestWebAccessState"))
+                    val reservation = withContext(Dispatchers.IO) { server.recorded() }
+                    assertEquals("/upload/photosupload/createUploadUrl", reservation.requestUrl?.encodedPath)
+                    val request = JsonParser.parseString(reservation.body.readUtf8()).asJsonObject
+                    assertEquals("PrimarySync", request["zoneName"].asString)
+                    val asset = request["assets"].asJsonObject.entrySet().single()
+                    assertEquals(bytes.size, asset.value.asInt)
+                    server.enqueue(json("""{"uploadUrls":{"${asset.key}":"${server.url("/transfer?token=placeholder")}"}}"""))
+                    val sent = withContext(Dispatchers.IO) { server.recorded() }
+                    assertEquals("POST", sent.method)
+                    assertEquals("/transfer", sent.requestUrl?.encodedPath)
+                    assertEquals("mock_upload_session=fixture", reservation.getHeader("Cookie"))
+                    assertNull(sent.getHeader("Cookie"))
+                    assertNull(sent.getHeader("Origin"))
+                    assertContentEquals(bytes, sent.body.readByteArray())
+                    server.enqueue(json("""{"singleFile":{"receipt":"placeholder","size":${bytes.size}}}"""))
+                    val register = withContext(Dispatchers.IO) { server.recorded() }
+                    assertEquals("/upload/photosupload/putAsset", register.requestUrl?.encodedPath)
+                    val commit = JsonParser.parseString(register.body.readUtf8()).asJsonObject
+                    assertEquals(asset.key, commit["importGroup"].asString)
+                    assertEquals("PrimarySync", commit["zoneName"].asString)
+                    val entry = commit["files"].asJsonArray.single().asJsonObject
+                    assertEquals("test.jpg", entry["fileName"].asString)
+                    assertEquals("placeholder", entry["singleFileUploadRequest"].asJsonObject["receipt"].asString)
+                    server.enqueue(json("""[{"cplMaster":"master","cplAsset":"asset","response":{"status":$status}}]"""))
+                    val outcome = upload.await()
+                    if (expected != null) {
+                        assertEquals(expected, outcome.getOrThrow())
+                    } else {
+                        val failure = assertIs<AppleFailure>(outcome.exceptionOrNull())
+                        assertEquals(FailureReason.UploadUnconfirmed, failure.reason)
+                        assertEquals(503, failure.httpStatus)
+                        assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+                    }
+                } finally {
+                    file.delete()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `upload rejects an untrusted reservation and does not transmit the file`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary(uploads = true)
+            val file = Files.createTempFile("gphoto-upload-test", ".jpg").toFile()
+            try {
+                file.writeText("fixture")
+                server.enqueue(json("{}"))
+                val upload = async {
+                    assertFailsWith<AppleFailure> { library.uploadJpeg(file, "test.jpg") }
+                }
+                withContext(Dispatchers.IO) { server.recorded() }
+                val request = withContext(Dispatchers.IO) { server.recorded() }
+                val key = JsonParser.parseString(request.body.readUtf8()).asJsonObject["assets"].asJsonObject.keySet().single()
+                server.enqueue(json("""{"uploadUrls":{"$key":"https://example.invalid/path?secret=fixture"}}"""))
+                val failure = upload.await()
+                assertEquals(FailureReason.InvalidResponse, failure.reason)
+                assertEquals(ApplePhase.Upload, failure.phase)
+                assertFalse(failure.message.orEmpty().contains("fixture"))
+                assertNull(server.takeRequest(100, TimeUnit.MILLISECONDS))
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    @Test
+    fun `upload availability and web approval are required before reservation`() = runBlocking {
+        val file = Files.createTempFile("gphoto-upload-test", ".jpg").toFile()
+        try {
+            file.writeText("fixture")
+            MockWebServer().use { server ->
+                val library = server.restoredLibrary()
+                assertEquals(FailureReason.UploadUnavailable,
+                    assertFailsWith<AppleFailure> { library.uploadJpeg(file, "test.jpg") }.reason)
+                assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+            }
+            MockWebServer().use { server ->
+                val library = server.restoredLibrary(uploads = true)
+                server.enqueue(json("""{"isICDRSDisabled":true}"""))
+                assertEquals(FailureReason.ApprovalRequired,
+                    assertFailsWith<AppleFailure> { library.uploadJpeg(file, "test.jpg") }.reason)
+                assertTrue(server.recorded().path.orEmpty().startsWith("/setup/requestWebAccessState"))
+                assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
     private fun MockWebServer.client(store: MemoryStore = MemoryStore()) =
         AppleClient(store, AppleClient.Endpoints(url("/auth"), url("/setup"), true),
             OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build())
 
     private suspend fun MockWebServer.restoredLibrary(
-        store: MemoryStore = MemoryStore(), service: Boolean = true, pcsRequired: Boolean = false,
+        store: MemoryStore = MemoryStore(), service: Boolean = true, pcsRequired: Boolean = false, uploads: Boolean = false,
     ): ApplePhotoLibrary {
         val client = client(store)
         store.blob = """{"version":1,"clientId":"mock","cookies":[]}"""
-        enqueue(account(service, pcsRequired))
+        enqueue(account(service, pcsRequired, uploads))
         assertEquals(SessionState.Restored, client.restore())
         recorded()
         return ApplePhotoLibrary(client)
     }
 
-    private fun MockWebServer.account(service: Boolean = true, pcsRequired: Boolean = false): MockResponse {
-        val services = if (service) """"ckdatabasews":{"url":"${url("/photos")}","pcsRequired":$pcsRequired}""" else ""
-        return json("""{"dsInfo":{"dsid":"123"},"webservices":{$services}}""")
+    private fun MockWebServer.account(service: Boolean = true, pcsRequired: Boolean = false, uploads: Boolean = false): MockResponse {
+        val services = listOfNotNull(
+            if (service) """"ckdatabasews":{"url":"${url("/photos")}","pcsRequired":$pcsRequired}""" else null,
+            if (uploads) """"photosupload":{"url":"${url("/upload")}"}""" else null,
+        ).joinToString(",")
+        return json("""{"dsInfo":{"dsid":"123"},"webservices":{$services}}""").apply {
+            if (uploads) addHeader("Set-Cookie", "mock_upload_session=fixture; Path=/")
+        }
     }
 
     private fun MockWebServer.challenge(state: String) {

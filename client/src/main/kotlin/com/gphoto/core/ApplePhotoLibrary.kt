@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
 import java.io.IOException
+import java.io.File
 import java.io.OutputStream
 import java.time.Instant
 import java.util.Base64
@@ -11,7 +12,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.ResponseBody
 
-class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess, PhotoTrash, VideoLibrary {
+class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess, PhotoTrash, VideoLibrary, PhotoUpload {
+    override suspend fun uploadJpeg(file: File, filename: String) = client.uploadJpeg(file, filename)
+
     override suspend fun requestPhotoAccess() = client.requestPhotoAccess()
 
     override suspend fun page(cursor: Long): PhotoPage {

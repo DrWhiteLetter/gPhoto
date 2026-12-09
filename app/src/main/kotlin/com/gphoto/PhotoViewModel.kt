@@ -21,6 +21,7 @@ import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoTrash
 import com.gphoto.core.SessionState
 import com.gphoto.core.TwoFactorChallenge
+import com.gphoto.core.UploadReceipt
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
@@ -38,6 +39,7 @@ internal enum class Action(@StringRes val title: Int) {
     Restore(R.string.restore), SignIn(R.string.sign_in), SendCode(R.string.send_code),
     Verify(R.string.verify), Library(R.string.library), Approval(R.string.approve), Preview(R.string.preview), PlayVideo(R.string.video_play),
     Export(R.string.export), SignOut(R.string.sign_out), Trash(R.string.trash_action), Share(R.string.share_action),
+    Upload(R.string.upload_title),
 }
 
 internal data class Feedback(
@@ -73,26 +75,38 @@ internal data class PhotoState(
     val trashed: Boolean = false,
 )
 
+internal sealed interface IncomingPhotos {
+    data class Review(val uris: List<Uri>) : IncomingPhotos
+    data class Progress(val current: Int, val total: Int) : IncomingPhotos
+    data class Result(
+        val uploaded: Int, val duplicates: Int, val skipped: Int, val total: Int,
+        val importProblem: ImportProblem?, val failure: Feedback?,
+    ) : IncomingPhotos
+}
+
 internal class PhotoViewModel(application: Application) : AndroidViewModel(application) {
     private val account = AppleClient(KeystoreSessionStore(application, "apple-photos"))
     private val cloud = ApplePhotoLibrary(account)
     private var demo = DemoLibrary { application.resources.openRawResource(R.raw.demo_video) }
     private val shareStore = PhotoShareStore(application)
+    private val imports = PhotoImportStore(application.cacheDir, application.contentResolver)
     private val exporter = PhotoExporter(File(application.cacheDir, "photo-export"))
     private val mutable = MutableStateFlow(PhotoState())
     val state = mutable.asStateFlow()
+    private val incoming = MutableStateFlow<IncomingPhotos?>(null)
+    val incomingPhotos = incoming.asStateFlow()
     val previews = PreviewCache(application.cacheDir, viewModelScope)
     val library: PhotoLibrary get() = if (mutable.value.screen == Screen.Demo) demo else cloud
     val trash: PhotoTrash get() = if (mutable.value.screen == Screen.Demo) demo else cloud
     private var operation: Job? = null
 
-    private val startupTime = System.currentTimeMillis()
     private val stageCleanup = viewModelScope.async(Dispatchers.IO) {
         exporter.discardAbandonedStages()
         shareStore.prune()
         application.cacheDir.listFiles { file ->
-            (file.name.startsWith("gphoto-playback-") || file.name.startsWith("gphoto-poster-")) &&
-                file.lastModified() < startupTime
+            (file.name.startsWith("gphoto-playback-") || file.name.startsWith("gphoto-poster-") ||
+                file.name.startsWith("gphoto-upload-")) &&
+                file.lastModified() < processStartedAt
         }?.forEach { it.delete() }
     }
 
@@ -256,6 +270,76 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         if (state.value.busy == Action.Share) operation?.cancel()
     }
 
+    fun receivePhotos(intent: Intent) {
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+        val context = getApplication<Application>()
+        val uris = try {
+            intent.sharedPhotos("${context.packageName}.share")
+        } catch (_: RuntimeException) {
+            emptyList()
+        }
+        val message = when {
+            incoming.value != null -> R.string.upload_pending
+            uris.isEmpty() -> R.string.upload_unreadable
+            uris.size > MAX_SHARED_PHOTOS -> R.string.upload_too_many
+            else -> {
+                incoming.value = IncomingPhotos.Review(uris)
+                if (state.value.busy == null && state.value.pendingExport == null) {
+                    mutable.value = state.value.copy(selected = null, marked = emptySet())
+                }
+                return
+            }
+        }
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
+    fun dismissIncomingPhotos() {
+        if (incoming.value !is IncomingPhotos.Progress) incoming.value = null
+    }
+
+    fun signInForUpload() {
+        if (state.value.busy != null) return
+        if (state.value.screen == Screen.Demo) leaveDemo()
+        showLogin()
+    }
+
+    fun uploadIncomingPhotos() {
+        val batch = (incoming.value as? IncomingPhotos.Review)?.uris ?: return
+        if (state.value.screen != Screen.Cloud || state.value.pendingExport != null) return
+        work(Action.Upload) {
+            var uploaded = 0
+            var duplicates = 0
+            var skipped = 0
+            var issue: ImportProblem? = null
+            var feedback: Feedback? = null
+            try {
+                stageCleanup.await()
+                for ((index, uri) in batch.withIndex()) {
+                    incoming.value = IncomingPhotos.Progress(index + 1, batch.size)
+                    try {
+                        when (withContext(Dispatchers.IO) { imports.upload(uri, cloud) }) {
+                            UploadReceipt.Accepted -> uploaded++
+                            UploadReceipt.AlreadyInLibrary -> duplicates++
+                        }
+                    } catch (failure: ImportFailure) {
+                        issue = issue ?: failure.problem
+                        skipped++
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                incoming.value = null
+                throw cancelled
+            } catch (failure: Exception) {
+                feedback = Feedback(Action.Upload, failure)
+                throw failure
+            } finally {
+                if (incoming.value != null) {
+                    incoming.value = IncomingPhotos.Result(uploaded, duplicates, skipped, batch.size, issue, feedback)
+                }
+            }
+        }
+    }
+
     fun moveToTrash(photo: Photo) {
         if (state.value.selected?.id != photo.id || state.value.pendingExport != null) return
         movePhotosToTrash(listOf(photo))
@@ -362,6 +446,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private companion object {
+        val processStartedAt = System.currentTimeMillis()
         val unsafeFilenameCharacters = Regex("""[\p{Cntrl}\p{Cf}/\\]""")
         val filenameExtension = Regex("[a-zA-Z0-9]{1,16}")
     }

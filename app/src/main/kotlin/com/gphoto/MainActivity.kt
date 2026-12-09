@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) photos.receivePhotos(intent)
         setContent {
             val darkTheme = isSystemInDarkTheme()
             val colors = if (darkTheme) darkColorScheme(
@@ -87,12 +88,19 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) { PhotoApp(photos, window, darkTheme) }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        photos.receivePhotos(intent)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) {
     val state by model.state.collectAsStateWithLifecycle()
+    val incoming by model.incomingPhotos.collectAsStateWithLifecycle()
+    UploadDialog(incoming, state, model)
     val gridState = key(state.screen) { rememberLazyGridState() }
     var compactGrid by rememberSaveable { mutableStateOf(true) }
     val snackbar = remember { SnackbarHostState() }
@@ -540,6 +548,7 @@ internal fun FeedbackCard(feedback: Feedback) {
         ApplePhase.Approval -> R.string.approve
         ApplePhase.Media -> R.string.phase_media
         ApplePhase.Trash -> R.string.trash_action
+        ApplePhase.Upload -> R.string.upload_title
     }) } ?: operation
     val message = stringResource(feedback.localMessage ?: when (feedback.reason) {
         FailureReason.SignInRejected -> R.string.error_sign_in
@@ -554,9 +563,13 @@ internal fun FeedbackCard(feedback: Feedback) {
         FailureReason.Network -> R.string.error_network
         FailureReason.TrashRejected -> R.string.error_trash_rejected
         FailureReason.TrashUnconfirmed -> R.string.error_trash_unconfirmed
+        FailureReason.UploadUnavailable -> R.string.upload_unavailable
+        FailureReason.UploadRejected -> R.string.upload_rejected
+        FailureReason.UploadUnconfirmed -> R.string.upload_unconfirmed
         null -> when (feedback.action) {
             Action.Export -> R.string.error_export
             Action.Share -> R.string.error_share
+            Action.Upload -> R.string.upload_unreadable
             Action.PlayVideo -> R.string.video_unavailable
             else -> R.string.error_generic
         }
