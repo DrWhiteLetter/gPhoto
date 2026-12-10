@@ -14,21 +14,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -44,7 +35,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -66,7 +57,6 @@ import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
 import java.text.NumberFormat
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.filterNotNull
 
 class MainActivity : ComponentActivity() {
     private val photos by viewModels<PhotoViewModel>()
@@ -98,11 +88,30 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) {
-    val state by model.state.collectAsStateWithLifecycle()
+    val state = model.state.collectAsStateWithLifecycle().value
     val incoming by model.incomingPhotos.collectAsStateWithLifecycle()
     UploadDialog(incoming, state, model)
     val gridState = key(state.screen) { rememberLazyGridState() }
-    var compactGrid by rememberSaveable { mutableStateOf(true) }
+    var gridZoom by rememberSaveable { mutableStateOf(GalleryZoom.Standard) }
+    val locale = LocalConfiguration.current.locales[0]
+    val photos = state.page.photos
+    val hasFeedback = state.feedback != null && state.marked.isEmpty()
+    fun changeZoom(target: GalleryZoom, focus: Offset = Offset.Unspecified) {
+        if (target == gridZoom) return
+        if (focus == Offset.Unspecified && !gridState.canScrollBackward) {
+            gridState.requestScrollToItem(0)
+        } else {
+            val anchor = gridState.layoutInfo.visibleItemsInfo.galleryAnchor(focus)
+            if (anchor != null) {
+                val index = galleryEntries(photos, target, locale).indexOfFirst { it.key == anchor.key }
+                if (index >= 0) {
+                    val feedbackItems = if (hasFeedback) 1 else 0
+                    gridState.requestScrollToItem(index + feedbackItems, -anchor.offset.y)
+                }
+            }
+        }
+        gridZoom = target
+    }
     val snackbar = remember { SnackbarHostState() }
     val trashedMessage = stringResource(if (state.screen == Screen.Demo) R.string.trash_demo_done else R.string.trash_done)
     LaunchedEffect(state.trashed) {
@@ -190,7 +199,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                     },
                 )
             } else if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
-                LibraryHeader(state, model, compactGrid, onGridDensityChange = { compactGrid = !compactGrid })
+                LibraryHeader(state, model, gridZoom, onGridZoom = { changeZoom(it) })
             } else {
                 TopAppBar(
                     title = { Text(stringResource(if (state.screen == Screen.Verification) R.string.two_factor else R.string.app_name)) },
@@ -212,7 +221,9 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
             }
             when (state.screen) {
                 Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
-                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState, compactGrid)
+                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState, gridZoom) { step, focus ->
+                    GalleryZoom.entries.getOrNull(gridZoom.ordinal + step)?.let { changeZoom(it, focus) }
+                }
             }
         }
     }
@@ -310,7 +321,7 @@ private fun Verify(state: PhotoState, model: PhotoViewModel) {
 }
 
 @Composable
-private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, compact: Boolean, onGridDensityChange: () -> Unit) {
+private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, zoom: GalleryZoom, onGridZoom: (GalleryZoom) -> Unit) {
     var menuOpen by remember { mutableStateOf(false) }
     val count = state.page.photos.size
     val locale = LocalConfiguration.current.locales[0]
@@ -342,13 +353,19 @@ private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, compact: Boo
                     Icon(Icons.Filled.MoreVert, stringResource(R.string.library_options))
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(if (compact) R.string.library_large_tiles else R.string.library_compact_tiles)) },
-                        onClick = {
-                            menuOpen = false
-                            onGridDensityChange()
-                        },
-                    )
+                    GalleryZoom.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(stringResource(option.title)) },
+                            leadingIcon = {
+                                if (option == zoom) Icon(Icons.Filled.Check, contentDescription = null)
+                            },
+                            modifier = Modifier.semantics { selected = option == zoom },
+                            onClick = {
+                                menuOpen = false
+                                onGridZoom(option)
+                            },
+                        )
+                    }
                     if (state.screen == Screen.Cloud) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.refresh)) },
@@ -399,90 +416,6 @@ private fun SelectionActions(state: PhotoState, model: PhotoViewModel, onTrash: 
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun Gallery(state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, compact: Boolean) {
-    val photos = state.page.photos
-    val latestState by rememberUpdatedState(state)
-    LaunchedEffect(gridState, model) {
-        snapshotFlow {
-            val current = latestState
-            val count = current.page.photos.size
-            val layout = gridState.layoutInfo
-            current.page.nextCursor?.takeIf {
-                count > 0 && current.autoFillAllowed && current.busy == null && current.feedback == null &&
-                    current.marked.isEmpty() && gridState.firstVisibleItemIndex == 0 &&
-                    gridState.firstVisibleItemScrollOffset == 0 && layout.totalItemsCount == count + 1 &&
-                    layout.visibleItemsInfo.any { item ->
-                        item.index == count - 1 && item.offset.y + item.size.height <= layout.viewportEndOffset
-                    }
-            }
-        }.filterNotNull().collect(model::fillVisibleGallery)
-    }
-    LazyVerticalGrid(
-        state = gridState,
-        columns = GridCells.Adaptive(if (compact) 72.dp else 116.dp),
-        contentPadding = PaddingValues(horizontal = 3.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        state.feedback?.takeIf { state.marked.isEmpty() }?.let { feedback ->
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FeedbackCard(feedback)
-                    if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
-                        Button(onClick = model::approve, enabled = state.busy == null) {
-                            Text(stringResource(R.string.approve))
-                        }
-                    }
-                }
-            }
-        }
-        items(photos, key = Photo::id) { photo ->
-            val shape = RoundedCornerShape(if (compact) 3.dp else 7.dp)
-            val selectionActive = state.marked.isNotEmpty()
-            val marked = photo.id in state.marked
-            Box(
-                Modifier.fillMaxWidth().aspectRatio(1f).clip(shape).background(MaterialTheme.colorScheme.surfaceContainer)
-                    .combinedClickable(
-                        enabled = state.busy == null,
-                        onClickLabel = stringResource(if (selectionActive) R.string.selection_toggle else R.string.detail),
-                        onLongClickLabel = stringResource(R.string.selection_toggle),
-                        onLongClick = { model.toggleMarked(photo) },
-                        onClick = { if (selectionActive) model.toggleMarked(photo) else model.select(photo) },
-                    )
-                    .then(if (selectionActive) Modifier.semantics { selected = marked } else Modifier),
-                contentAlignment = Alignment.Center,
-            ) {
-                Preview(model.previews, model.library, photo, PreviewSize.Thumbnail)
-                if (photo.isVideo) VideoBadge(Modifier.align(Alignment.BottomEnd))
-                if (marked) {
-                    Surface(
-                        modifier = Modifier.align(Alignment.TopStart).padding(5.dp).size(24.dp),
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary,
-                    ) {
-                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.padding(4.dp))
-                    }
-                }
-            }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                when {
-                    state.busy != null -> Text(stringResource(state.busy.title))
-                    state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
-                    state.feedback != null -> TextButton(onClick = model::nextPage) { Text(stringResource(R.string.retry)) }
-                    state.page.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
-                        Text(stringResource(R.string.load_more))
-                    }
-                    photos.isEmpty() -> Text(stringResource(R.string.empty))
-                }
-            }
-        }
-    }
-}
-
 @Composable
 internal fun VideoBadge(modifier: Modifier = Modifier, compact: Boolean = false) {
     Surface(
@@ -503,16 +436,16 @@ private data class PreviewResult(val image: Bitmap? = null, val failure: Feedbac
 @Composable
 internal fun Preview(
     previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize, description: Boolean = true,
-    zoom: PhotoZoom? = null,
+    zoom: PhotoZoom? = null, smallThumbnail: Boolean = false,
 ) {
-    var result by remember(previews, library, photo, size) {
-        val cached = previews.cached(library, photo, size)
+    var result by remember(previews, library, photo, size, smallThumbnail) {
+        val cached = previews.cached(library, photo, size, smallThumbnail)
         mutableStateOf(PreviewResult(cached, loaded = cached != null))
     }
-    LaunchedEffect(previews, library, photo, size) {
+    LaunchedEffect(previews, library, photo, size, smallThumbnail) {
         if (result.loaded) return@LaunchedEffect
         result = try {
-            PreviewResult(previews.load(library, photo, size), loaded = true)
+            PreviewResult(previews.load(library, photo, size, smallThumbnail), loaded = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -530,7 +463,7 @@ internal fun Preview(
         )
         !result.loaded && size == PreviewSize.Detail -> CircularProgressIndicator(Modifier.size(28.dp))
         result.failure != null && size == PreviewSize.Detail -> FeedbackCard(requireNotNull(result.failure))
-        result.loaded && !photo.isVideo -> Text(stringResource(R.string.no_preview), Modifier.padding(8.dp), style = MaterialTheme.typography.labelMedium)
+        result.loaded && !photo.isVideo && !smallThumbnail -> Text(stringResource(R.string.no_preview), Modifier.padding(8.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
 

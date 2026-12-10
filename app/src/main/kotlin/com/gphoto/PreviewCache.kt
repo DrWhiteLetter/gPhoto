@@ -35,7 +35,9 @@ internal class PreviewCache(
     private val diskMaxBytes: Long = 128L * 1024 * 1024,
 ) {
     // A refreshed listing creates new photo instances, even when stable asset IDs match.
-    private data class Key(val library: PhotoLibrary, val photo: Photo, val size: PreviewSize)
+    private data class Key(
+        val library: PhotoLibrary, val photo: Photo, val size: PreviewSize, val smallThumbnail: Boolean = false,
+    )
 
     private class Pool(bitmapBudget: Int, encodedBudget: Int) {
         val bitmaps = object : LruCache<Key, Bitmap>(bitmapBudget) {
@@ -63,11 +65,13 @@ internal class PreviewCache(
     private val diskEntries = LinkedHashMap<Key, DiskEntry>(16, 0.75f, true)
     private var diskBytes = 0L
 
-    fun cached(library: PhotoLibrary, photo: Photo, size: PreviewSize): Bitmap? =
-        pool(size).bitmaps.get(Key(library, photo, size))
+    fun cached(library: PhotoLibrary, photo: Photo, size: PreviewSize, smallThumbnail: Boolean = false): Bitmap? =
+        pool(size).bitmaps.get(Key(library, photo, size, smallThumbnail))
 
-    suspend fun load(library: PhotoLibrary, photo: Photo, size: PreviewSize): Bitmap? {
-        val key = Key(library, photo, size)
+    suspend fun load(
+        library: PhotoLibrary, photo: Photo, size: PreviewSize, smallThumbnail: Boolean = false,
+    ): Bitmap? {
+        val key = Key(library, photo, size, smallThumbnail)
         val pool = pool(size)
         val flight = synchronized(lock) {
             pool.bitmaps.get(key)?.let { return it }
@@ -103,15 +107,15 @@ internal class PreviewCache(
 
     fun remove(library: PhotoLibrary, photo: Photo) {
         val files = synchronized(lock) {
-            PreviewSize.entries.forEach { size ->
-                val key = Key(library, photo, size)
+            val thumbnail = Key(library, photo, PreviewSize.Thumbnail)
+            val detail = Key(library, photo, PreviewSize.Detail)
+            thumbnails.encoded.remove(thumbnail)
+            details.encoded.remove(detail)
+            listOf(thumbnail, thumbnail.copy(smallThumbnail = true), detail).forEach { key ->
                 flights.remove(key)?.task?.cancel()
-                pool(size).apply {
-                    bitmaps.remove(key)
-                    encoded.remove(key)
-                }
+                pool(key.size).bitmaps.remove(key)
             }
-            listOfNotNull(forgetDiskEntry(Key(library, photo, PreviewSize.Thumbnail)))
+            listOfNotNull(forgetDiskEntry(thumbnail))
         }
         deleteFiles(files)
     }
@@ -142,16 +146,22 @@ internal class PreviewCache(
     private fun pool(size: PreviewSize) = if (size == PreviewSize.Thumbnail) thumbnails else details
 
     private suspend fun fetch(key: Key, pool: Pool, flight: Flight): Bitmap? {
-        val (library, photo, size) = key
-        val stored = pool.encoded.get(key)
+        val (library, photo, size, smallThumbnail) = key
+        val sourceKey = key.copy(smallThumbnail = false)
+        val limit = when {
+            smallThumbnail -> 96
+            size == PreviewSize.Thumbnail -> 320
+            else -> 1600
+        }
+        val stored = pool.encoded.get(sourceKey)
         val diskEntry = if (stored == null && size == PreviewSize.Thumbnail) {
-            synchronized(lock) { diskEntries[key] }
+            synchronized(lock) { diskEntries[sourceKey] }
         } else null
         val localBytes = stored ?: diskEntry?.let { readThumbnail(it.file) }
-        val localBitmap = localBytes?.let { decodePreview(it, size) }
+        val localBitmap = localBytes?.let { decodePreview(it, limit) }
         if (diskEntry != null && localBitmap == null) {
             synchronized(lock) {
-                if (diskEntries[key] === diskEntry) forgetDiskEntry(key) else null
+                if (diskEntries[sourceKey] === diskEntry) forgetDiskEntry(sourceKey) else null
             }?.delete()
         }
         val bytes = if (localBitmap != null) localBytes else try {
@@ -161,14 +171,16 @@ internal class PreviewCache(
             null
         }
         val bitmap = localBitmap ?: if (bytes != null) {
-            decodePreview(bytes, size)
+            decodePreview(bytes, limit)
         } else if (photo.isVideo && library is VideoLibrary && cacheDir != null) {
-            posterSlot.withPermit { loadPoster(library, photo, size, cacheDir) }
+            posterSlot.withPermit { loadPoster(library, photo, limit, cacheDir) }
         } else null
         currentCoroutineContext().ensureActive()
         if (bitmap == null) return null
 
-        val staged = if (size == PreviewSize.Thumbnail && (diskEntry == null || localBitmap == null)) {
+        val staged = if (size == PreviewSize.Thumbnail && (diskEntry == null || localBitmap == null) &&
+            (!smallThumbnail || (bytes != null && bytes.size <= MAX_THUMBNAIL_BYTES))
+        ) {
             stageThumbnail(bytes, bitmap)
         } else null
         var committed = false
@@ -176,10 +188,10 @@ internal class PreviewCache(
             currentCoroutineContext().ensureActive()
             val obsolete = synchronized(lock) {
                 if (flights[key] !== flight) return null
-                if (bytes != null && bytes.size <= pool.encoded.maxSize()) pool.encoded.put(key, bytes)
+                if (bytes != null && bytes.size <= pool.encoded.maxSize()) pool.encoded.put(sourceKey, bytes)
                 pool.bitmaps.put(key, bitmap)
                 if (staged == null) emptyList() else {
-                    val evicted = storeDiskEntry(key, staged)
+                    val evicted = storeDiskEntry(sourceKey, staged)
                     committed = true
                     evicted
                 }
@@ -243,15 +255,15 @@ internal class PreviewCache(
         }
     }
 
-    private suspend fun decodePreview(bytes: ByteArray, size: PreviewSize): Bitmap? =
-        withContext(Dispatchers.Default) { decode(bytes, size) }
+    private suspend fun decodePreview(bytes: ByteArray, limit: Int): Bitmap? =
+        withContext(Dispatchers.Default) { decode(bytes, limit) }
 
-    private suspend fun loadPoster(library: VideoLibrary, photo: Photo, size: PreviewSize, directory: File): Bitmap? {
+    private suspend fun loadPoster(library: VideoLibrary, photo: Photo, limit: Int, directory: File): Bitmap? {
         val clip = File.createTempFile("gphoto-poster-", ".mp4", directory)
         try {
             if (!clip.outputStream().buffered().use { library.video(photo, VideoPurpose.Poster, it) }) return null
             currentCoroutineContext().ensureActive()
-            return videoPoster(clip, previewLimit(size))
+            return videoPoster(clip, limit)
         } catch (_: VideoLimitExceeded) {
             return null
         } finally {
@@ -259,10 +271,7 @@ internal class PreviewCache(
         }
     }
 
-    private fun previewLimit(size: PreviewSize) = if (size == PreviewSize.Thumbnail) 320 else 1600
-
-    private fun decode(bytes: ByteArray, size: PreviewSize): Bitmap? {
-        val limit = previewLimit(size)
+    private fun decode(bytes: ByteArray, limit: Int): Bitmap? {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
         var sample = 1

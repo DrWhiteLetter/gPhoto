@@ -24,7 +24,7 @@ class PhotoPinchTest {
         val context = instrumentation.targetContext
         assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
         ActivityScenario.launch(MainActivity::class.java).use {
-            tap(awaitNode { it.text?.toString() in setOf("Open demo", "Demo öffnen") })
+            openDemo()
             tap(awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" })
             awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
             val image = awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" }
@@ -40,20 +40,83 @@ class PhotoPinchTest {
         }
     }
 
-    private fun awaitNode(match: (AccessibilityNodeInfo) -> Boolean): Rect {
+    @Test
+    fun libraryPinchStepsThroughMonthYearAndLargeGrids() {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openDemo()
+            fun firstPhoto(expectedWidth: (Int) -> Boolean = { true }) = awaitNode { node ->
+                node.contentDescription?.toString() == "gPhoto-01.jpg" &&
+                    expectedWidth(Rect().also(node::getBoundsInScreen).width())
+            }
+            fun awaitMonthLabel() = awaitNode {
+                it.text?.toString()?.let { text -> text.contains("2026") && text.any(Char::isLetter) } == true
+            }
+
+            val width = context.resources.displayMetrics.widthPixels
+            fun step(out: Boolean) {
+                val row = firstPhoto().apply { left = 0; right = width }
+                val narrow = width * 0.1f
+                val wide = width * 0.26f
+                if (out) pinch(row, wide, narrow) else pinch(row, narrow, wide)
+                instrumentation.waitForIdleSync()
+            }
+
+            val standard = firstPhoto().width()
+            step(out = true)
+            awaitMonthLabel()
+            val months = firstPhoto { it < standard }.width()
+
+            step(out = true)
+            awaitNode { it.text?.toString() == "2026" }
+            awaitNode { it.text?.toString() == "2025" }
+            firstPhoto { it < months }
+
+            step(out = false)
+            awaitMonthLabel()
+            step(out = false)
+            firstPhoto { it == standard }
+            step(out = false)
+            tap(firstPhoto { it > standard })
+            awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
+        }
+    }
+
+    private fun openDemo() {
         val deadline = SystemClock.uptimeMillis() + 8_000
         while (SystemClock.uptimeMillis() < deadline) {
-            val root = automation.rootInActiveWindow
-            val pending = ArrayDeque<AccessibilityNodeInfo>()
-            if (root != null) pending.add(root)
-            while (pending.isNotEmpty()) {
-                val node = pending.removeFirst()
-                if (match(node)) return Rect().also(node::getBoundsInScreen)
-                repeat(node.childCount) { index -> node.getChild(index)?.let(pending::addLast) }
-            }
+            automation.waitForIdle(300, 5_000)
+            val nodes = visibleNodes()
+            if (nodes.any { it.text?.toString() in setOf("Demo library", "Demo-Mediathek") }) return
+            val label = nodes.firstOrNull { it.text?.toString() in setOf("Open demo", "Demo öffnen") } ?: continue
+            tap(Rect().also(label::getBoundsInScreen))
+            SystemClock.sleep(200)
+        }
+        throw AssertionError("The demo library did not open")
+    }
+
+    private fun awaitNode(match: (AccessibilityNodeInfo) -> Boolean): Rect {
+        var visibleLabels = emptyList<String>()
+        val deadline = SystemClock.uptimeMillis() + 8_000
+        while (SystemClock.uptimeMillis() < deadline) {
+            val nodes = visibleNodes()
+            nodes.firstOrNull(match)?.let { return Rect().also(it::getBoundsInScreen) }
+            visibleLabels = nodes.mapNotNull { (it.text ?: it.contentDescription)?.toString() }
             SystemClock.sleep(40)
         }
-        throw AssertionError("Expected demo control was not visible")
+        throw AssertionError("Expected demo control was not visible. Visible labels: $visibleLabels")
+    }
+
+    private fun visibleNodes(): List<AccessibilityNodeInfo> = buildList {
+        if (android.os.Build.VERSION.SDK_INT >= 33) automation.clearCache()
+        val pending = ArrayDeque<AccessibilityNodeInfo>()
+        automation.rootInActiveWindow?.let(pending::addLast)
+        while (pending.isNotEmpty()) {
+            val node = pending.removeFirst()
+            add(node)
+            repeat(node.childCount) { index -> node.getChild(index)?.let(pending::addLast) }
+        }
     }
 
     private fun tap(bounds: Rect) {

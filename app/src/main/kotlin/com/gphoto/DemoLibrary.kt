@@ -28,7 +28,7 @@ internal class DemoLibrary(private val openVideo: (() -> InputStream)? = null) :
     private var photos = (1..18).map { number ->
         Photo(
             "demo-$number", "gPhoto-%02d.jpg".format(java.util.Locale.ROOT, number), "image/jpeg",
-            metadata = PhotoMetadata(Instant.parse("2026-01-18T12:00:00Z").minus(number.toLong(), ChronoUnit.DAYS), 1800, 1440),
+            metadata = PhotoMetadata(Instant.parse("2026-02-08T12:00:00Z").minus((number - 1L) * 4, ChronoUnit.DAYS), 1800, 1440),
         )
     } + listOfNotNull(openVideo?.let {
         Photo("demo-video", "gPhoto-Demo.mp4", "video/mp4", isVideo = true, metadata = PhotoMetadata(width = 480, height = 270))

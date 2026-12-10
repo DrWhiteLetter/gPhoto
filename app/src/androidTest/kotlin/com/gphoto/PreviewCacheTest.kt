@@ -32,7 +32,10 @@ class PreviewCacheTest {
         }
         val cache = PreviewCache()
 
+        val overview = requireNotNull(cache.load(library, photo, PreviewSize.Thumbnail, smallThumbnail = true))
+        assertSame(overview, cache.cached(library, photo, PreviewSize.Thumbnail, smallThumbnail = true))
         val thumbnail = requireNotNull(cache.load(library, photo, PreviewSize.Thumbnail))
+        assertTrue(thumbnail.width > overview.width)
         assertSame(thumbnail, cache.cached(library, photo, PreviewSize.Thumbnail))
         assertSame(thumbnail, cache.load(library, photo, PreviewSize.Thumbnail))
         val detail = requireNotNull(cache.load(library, photo, PreviewSize.Detail))
