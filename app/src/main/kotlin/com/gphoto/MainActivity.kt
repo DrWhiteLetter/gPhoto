@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
@@ -56,6 +57,7 @@ import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
 import java.text.NumberFormat
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 
 class MainActivity : ComponentActivity() {
@@ -88,7 +90,7 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) {
-    val state = model.state.collectAsStateWithLifecycle().value
+    val state by model.state.collectAsStateWithLifecycle()
     val incoming by model.incomingPhotos.collectAsStateWithLifecycle()
     UploadDialog(incoming, state, model)
     val gridState = key(state.screen) { rememberLazyGridState() }
@@ -96,7 +98,8 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val locale = LocalConfiguration.current.locales[0]
     val photos = state.page.photos
     val hasFeedback = state.feedback != null && state.marked.isEmpty()
-    fun changeZoom(target: GalleryZoom, focus: Offset = Offset.Unspecified) {
+    val density = LocalDensity.current
+    fun changeZoom(target: GalleryZoom, focus: Offset = Offset.Unspecified, destination: Offset = focus) {
         if (target == gridZoom) return
         if (focus == Offset.Unspecified && !gridState.canScrollBackward) {
             gridState.requestScrollToItem(0)
@@ -106,7 +109,17 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                 val index = galleryEntries(photos, target, locale).indexOfFirst { it.key == anchor.key }
                 if (index >= 0) {
                     val feedbackItems = if (hasFeedback) 1 else 0
-                    gridState.requestScrollToItem(index + feedbackItems, -anchor.offset.y)
+                    val anchorY = if (focus == Offset.Unspecified) anchor.offset.y else {
+                        val fraction = ((focus.y - anchor.offset.y) / anchor.size.height).coerceIn(0f, 1f)
+                        val tileWidth = with(density) {
+                            val gap = (if (target.isOverview) 1.dp else 3.dp).roundToPx()
+                            val available = (gridState.layoutInfo.viewportSize.width - gap * 2).coerceAtLeast(1)
+                            val columns = ((available + gap) / (target.tileWidth.dp.roundToPx() + gap)).coerceAtLeast(1)
+                            (available - gap * (columns - 1)).toFloat() / columns
+                        }
+                        (destination.y - fraction * tileWidth).roundToInt()
+                    }
+                    gridState.requestScrollToItem(index + feedbackItems, -anchorY)
                 }
             }
         }
@@ -221,8 +234,8 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
             }
             when (state.screen) {
                 Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
-                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState, gridZoom) { step, focus ->
-                    GalleryZoom.entries.getOrNull(gridZoom.ordinal + step)?.let { changeZoom(it, focus) }
+                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState, gridZoom) { target, focus, destination ->
+                    changeZoom(target, focus, destination)
                 }
             }
         }

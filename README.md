@@ -22,6 +22,8 @@ Die Mediathek zeigt ein kompaktes Raster und die Anzahl der geladenen Objekte. B
 
 Halte ein Objekt im Raster länger gedrückt, um die Mehrfachauswahl zu starten. Wähle weitere Objekte durch Antippen. Über **Teilen** übergibst du die Originale an die Android-Teileauswahl. **Papierkorb** verschiebt die Auswahl nach Bestätigung. Beim Teilen gelten höchstens 100 Objekte und 256 MiB pro Auswahl. [Android-Teileauswahl](https://developer.android.com/develop/ui/compose/sharing/send)
 
+Ziehe in der Mediathek zwei Finger auseinander oder zusammen. Das Raster folgt der Bewegung und blendet beim Loslassen zur nächsten Rasterstufe über. Eine kurze Geste fährt weich zur bisherigen Größe zurück.
+
 Ziehe zwei Finger auf einem geöffneten Foto auseinander oder zusammen, um es zu vergrößern oder zu verkleinern. Ein vergrößertes Foto lässt sich mit einem Finger verschieben.
 
 In der Bildansicht wechselst du per horizontalem Wisch oder Filmstreifen zum nächsten Foto. Wische auf dem Bild nach oben oder tippe auf das **Info-Symbol**, um die verfügbaren Metadaten zu sehen.

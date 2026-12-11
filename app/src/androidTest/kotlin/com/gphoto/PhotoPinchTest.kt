@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -23,8 +24,8 @@ class PhotoPinchTest {
     fun pinchZoomsInAndBackOutInTheDemoPhotoViewer() {
         val context = instrumentation.targetContext
         assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
-        ActivityScenario.launch(MainActivity::class.java).use {
-            openDemo()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
             tap(awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" })
             awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
             val image = awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" }
@@ -44,8 +45,8 @@ class PhotoPinchTest {
     fun libraryPinchStepsThroughMonthYearAndLargeGrids() {
         val context = instrumentation.targetContext
         assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
-        ActivityScenario.launch(MainActivity::class.java).use {
-            openDemo()
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
             fun firstPhoto(expectedWidth: (Int) -> Boolean = { true }) = awaitNode { node ->
                 node.contentDescription?.toString() == "gPhoto-01.jpg" &&
                     expectedWidth(Rect().also(node::getBoundsInScreen).width())
@@ -63,7 +64,9 @@ class PhotoPinchTest {
                 instrumentation.waitForIdleSync()
             }
 
-            val standard = firstPhoto().width()
+            val initialTile = firstPhoto()
+            val standard = initialTile.width()
+            assertGridZoomFollowsFingers(initialTile, width)
             step(out = true)
             awaitMonthLabel()
             val months = firstPhoto { it < standard }.width()
@@ -83,17 +86,41 @@ class PhotoPinchTest {
         }
     }
 
-    private fun openDemo() {
+    private fun assertGridZoomFollowsFingers(tile: Rect, width: Int) {
+        val row = Rect(tile).apply { left = 0; right = width }
+        val before = sampleImage(tile)
+        val from = width * 0.26f
+        val to = from * 0.88f
+        pinch(row, from, to, beforeRelease = {
+            assertTrue("The raster should visibly zoom while both fingers are down",
+                differences(before, sampleImage(tile)) > 20)
+        })
+        SystemClock.sleep(240)
+        assertTrue("A small gesture should settle back to the original raster",
+            differences(before, sampleImage(tile)) < 12)
+    }
+
+    private fun openDemo(scenario: ActivityScenario<MainActivity>) {
         val deadline = SystemClock.uptimeMillis() + 8_000
-        while (SystemClock.uptimeMillis() < deadline) {
-            automation.waitForIdle(300, 5_000)
-            val nodes = visibleNodes()
-            if (nodes.any { it.text?.toString() in setOf("Demo library", "Demo-Mediathek") }) return
-            val label = nodes.firstOrNull { it.text?.toString() in setOf("Open demo", "Demo öffnen") } ?: continue
-            tap(Rect().also(label::getBoundsInScreen))
-            SystemClock.sleep(200)
+        var opened = false
+        while (!opened && SystemClock.uptimeMillis() < deadline) {
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[PhotoViewModel::class.java]
+                if (model.state.value.busy == null) {
+                    model.showDemo()
+                    opened = true
+                }
+            }
+            if (!opened) SystemClock.sleep(40)
         }
-        throw AssertionError("The demo library did not open")
+        try {
+            awaitNode { it.text?.toString() in setOf("Demo library", "Demo-Mediathek") }
+        } catch (failure: AssertionError) {
+            scenario.onActivity { activity ->
+                val state = ViewModelProvider(activity)[PhotoViewModel::class.java].state.value
+                throw AssertionError("Demo state ${state.screen}, operation ${state.busy}, loaded ${state.page.photos.size}", failure)
+            }
+        }
     }
 
     private fun awaitNode(match: (AccessibilityNodeInfo) -> Boolean): Rect {
@@ -126,7 +153,7 @@ class PhotoPinchTest {
         send(down, MotionEvent.ACTION_UP, bounds.exactCenterY(), point)
     }
 
-    private fun pinch(bounds: Rect, from: Float, to: Float) {
+    private fun pinch(bounds: Rect, from: Float, to: Float, beforeRelease: () -> Unit = {}) {
         val down = SystemClock.uptimeMillis()
         val x = bounds.exactCenterX()
         val y = bounds.exactCenterY()
@@ -138,9 +165,13 @@ class PhotoPinchTest {
             val span = from + (to - from) * (step + 1) / 16
             send(down, MotionEvent.ACTION_MOVE, y, floatArrayOf(x - span, x + span))
         }
-        send(down, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), y,
-            floatArrayOf(x - to, x + to))
-        send(down, MotionEvent.ACTION_UP, y, floatArrayOf(x - to))
+        try {
+            beforeRelease()
+        } finally {
+            send(down, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), y,
+                floatArrayOf(x - to, x + to))
+            send(down, MotionEvent.ACTION_UP, y, floatArrayOf(x - to))
+        }
     }
 
     private fun send(down: Long, action: Int, y: Float, positions: FloatArray) {

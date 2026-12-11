@@ -1,6 +1,9 @@
 package com.gphoto
 
 import android.text.format.DateFormat
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -25,9 +28,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -43,7 +53,9 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.launch
 
 internal enum class GalleryZoom(val tileWidth: Int, val title: Int, val datePattern: String? = null) {
     Large(116, R.string.library_large_tiles),
@@ -99,46 +111,114 @@ internal fun List<LazyGridItemInfo>.galleryAnchor(focus: Offset): LazyGridItemIn
     }
 }
 
-private fun Modifier.galleryPinch(onStep: (Int, Offset) -> Unit): Modifier = pointerInput(Unit) {
+private data class GalleryTransform(
+    val scale: Float = 1f,
+    val origin: Offset = Offset.Zero,
+    val focus: Offset = origin,
+)
+
+private fun DrawScope.drawGridFrame(layer: GraphicsLayer, transform: GalleryTransform) {
+    val pan = transform.focus - transform.origin
+    withTransform({
+        translate(pan.x, pan.y)
+        scale(transform.scale, transform.scale, transform.origin)
+    }) { drawLayer(layer) }
+}
+
+private fun Modifier.galleryPinch(
+    onTransform: (GalleryTransform) -> Unit,
+    onEnd: (GalleryTransform, Boolean) -> Unit,
+): Modifier = pointerInput(Unit) {
     awaitEachGesture {
         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-        var zoom = 1f
+        var transform: GalleryTransform? = null
         var pinching = false
-        var stepped = false
-        do {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
-            pinching = pinching || event.changes.count { it.pressed } > 1
-            if (pinching) {
-                if (!stepped) {
-                    zoom *= event.calculateZoom()
-                    val step = when {
-                        zoom >= 1.18f -> -1
-                        zoom <= 1f / 1.18f -> 1
-                        else -> 0
-                    }
+        var scale = 1f
+        try {
+            do {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val hasTwoFingers = event.changes.count { it.pressed } > 1
+                if (hasTwoFingers && !pinching) {
+                    val fingers = event.changes.filter { it.pressed }
+                    val focus = fingers.fold(Offset.Zero) { sum, finger -> sum + finger.position } / fingers.size.toFloat()
+                    val initial = GalleryTransform(origin = focus)
+                    transform = initial
+                    pinching = true
+                    onTransform(initial)
+                } else if (hasTwoFingers && transform != null) {
                     val focus = event.calculateCentroid()
-                    if (step != 0 && focus != Offset.Unspecified) {
-                        stepped = true
-                        onStep(step, focus)
+                    if (focus != Offset.Unspecified) {
+                        scale *= event.calculateZoom()
+                        transform = transform.copy(
+                            scale = scale.coerceIn(0.72f, 1.42f),
+                            focus = focus,
+                        )
+                        onTransform(transform)
                     }
+                } else if (!hasTwoFingers && transform != null) {
+                    onEnd(transform, true)
+                    transform = null
                 }
-                event.changes.forEach { it.consume() }
-            }
-        } while (event.changes.any { it.pressed })
+                if (pinching) event.changes.forEach { it.consume() }
+            } while (event.changes.any { it.pressed })
+        } finally {
+            transform?.let { onEnd(it, false) }
+        }
     }
 }
 
 @Composable
 internal fun Gallery(
     state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, zoom: GalleryZoom,
-    onZoomStep: (Int, Offset) -> Unit,
+    onZoom: (GalleryZoom, Offset, Offset) -> Unit,
 ) {
     val locale = LocalConfiguration.current.locales[0]
     val photos = state.page.photos
     val entries = remember(photos, zoom, locale) { galleryEntries(photos, zoom, locale) }
     val latestState by rememberUpdatedState(state)
     val latestEntries by rememberUpdatedState(entries)
-    val zoomStep by rememberUpdatedState(onZoomStep)
+    val scope = rememberCoroutineScope()
+    val frame = rememberGraphicsLayer()
+    var transform by remember { mutableStateOf(GalleryTransform()) }
+    var outgoing by remember { mutableStateOf<GalleryTransform?>(null) }
+    var blend by remember { mutableFloatStateOf(0f) }
+    var settle by remember { mutableStateOf<Job?>(null) }
+    val onTransform by rememberUpdatedState<(GalleryTransform) -> Unit> { current ->
+        settle?.cancel()
+        settle = null
+        outgoing = null
+        transform = current
+    }
+    val onEnd by rememberUpdatedState<(GalleryTransform, Boolean) -> Unit> { current, finished ->
+        val step = when {
+            current.scale >= 1.18f -> -1
+            current.scale <= 1f / 1.18f -> 1
+            else -> 0
+        }
+        val target = GalleryZoom.entries.getOrNull(zoom.ordinal + step)
+        settle = if (finished && target != null && target != zoom) {
+            // Keep the frame under the fingers visible while the grid lays out the new columns.
+            blend = 0f
+            outgoing = current
+            transform = GalleryTransform()
+            onZoom(target, current.origin, current.focus)
+            scope.launch {
+                withFrameNanos { }
+                animate(0f, 1f, animationSpec = tween(220, easing = FastOutSlowInEasing)) { value, _ -> blend = value }
+                outgoing = null
+            }
+        } else {
+            scope.launch {
+                animate(0f, 1f, animationSpec = tween(180, easing = FastOutSlowInEasing)) { progress, _ ->
+                    transform = current.copy(
+                        scale = current.scale + (1f - current.scale) * progress,
+                        focus = current.focus + (current.origin - current.focus) * progress,
+                    )
+                }
+                transform = GalleryTransform()
+            }
+        }
+    }
     LaunchedEffect(gridState, model) {
         snapshotFlow {
             val current = latestState
@@ -155,46 +235,67 @@ internal fun Gallery(
         }.filterNotNull().collect(model::fillVisibleGallery)
     }
     val gap = if (zoom.isOverview) 1.dp else 3.dp
-    LazyVerticalGrid(
-        modifier = Modifier.fillMaxSize().galleryPinch { step, focus -> zoomStep(step, focus) },
-        state = gridState,
-        columns = GridCells.Adaptive(zoom.tileWidth.dp),
-        contentPadding = PaddingValues(horizontal = gap, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(gap),
-        verticalArrangement = Arrangement.spacedBy(gap),
+    val background = MaterialTheme.colorScheme.background
+    Box(
+        Modifier.fillMaxSize().clipToBounds()
+            .galleryPinch({ onTransform(it) }, { current, finished -> onEnd(current, finished) }),
     ) {
-        state.feedback?.takeIf { state.marked.isEmpty() }?.let { feedback ->
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FeedbackCard(feedback)
-                    if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
-                        Button(onClick = model::approve, enabled = state.busy == null) {
-                            Text(stringResource(R.string.approve))
+        LazyVerticalGrid(
+            modifier = Modifier.fillMaxSize().drawWithContent {
+                val previous = outgoing
+                if (previous != null) {
+                    drawContent()
+                    frame.alpha = 1f - blend
+                    val drift = if (previous.scale > 1f) 0.08f else -0.08f
+                    drawGridFrame(frame, previous.copy(scale = previous.scale * (1f + blend * drift)))
+                } else {
+                    frame.alpha = 1f
+                    frame.record {
+                        drawRect(background)
+                        this@drawWithContent.drawContent()
+                    }
+                    drawGridFrame(frame, transform)
+                }
+            },
+            state = gridState,
+            columns = GridCells.Adaptive(zoom.tileWidth.dp),
+            contentPadding = PaddingValues(horizontal = gap, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalArrangement = Arrangement.spacedBy(gap),
+        ) {
+            state.feedback?.takeIf { state.marked.isEmpty() }?.let { feedback ->
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FeedbackCard(feedback)
+                        if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
+                            Button(onClick = model::approve, enabled = state.busy == null) {
+                                Text(stringResource(R.string.approve))
+                            }
                         }
                     }
                 }
             }
-        }
-        items(
-            entries, key = GalleryEntry::key,
-            span = { GridItemSpan(if (it is GalleryEntry.Period) maxLineSpan else 1) },
-            contentType = { it is GalleryEntry.Period },
-        ) { entry ->
-            when (entry) {
-                is GalleryEntry.Period -> GalleryDateLabel(entry.label)
-                is GalleryEntry.Media -> GalleryTile(entry.photo, state, model, zoom)
+            items(
+                entries, key = GalleryEntry::key,
+                span = { GridItemSpan(if (it is GalleryEntry.Period) maxLineSpan else 1) },
+                contentType = { it is GalleryEntry.Period },
+            ) { entry ->
+                when (entry) {
+                    is GalleryEntry.Period -> GalleryDateLabel(entry.label)
+                    is GalleryEntry.Media -> GalleryTile(entry.photo, state, model, zoom)
+                }
             }
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                when {
-                    state.busy != null -> Text(stringResource(state.busy.title))
-                    state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
-                    state.feedback != null -> TextButton(onClick = model::nextPage) { Text(stringResource(R.string.retry)) }
-                    state.page.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
-                        Text(stringResource(R.string.load_more))
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                    when {
+                        state.busy != null -> Text(stringResource(state.busy.title))
+                        state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
+                        state.feedback != null -> TextButton(onClick = model::nextPage) { Text(stringResource(R.string.retry)) }
+                        state.page.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
+                            Text(stringResource(R.string.load_more))
+                        }
+                        entries.isEmpty() -> Text(stringResource(R.string.empty))
                     }
-                    entries.isEmpty() -> Text(stringResource(R.string.empty))
                 }
             }
         }
