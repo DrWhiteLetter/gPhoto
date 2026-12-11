@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.accessibilityservice.AccessibilityService
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -26,7 +27,8 @@ class PhotoPinchTest {
         assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             openDemo(scenario)
-            tap(awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" })
+            val tile = awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" }
+            tap(tile)
             awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
             val image = awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" }
             val base = sampleImage(image)
@@ -38,6 +40,24 @@ class PhotoPinchTest {
             pinch(image, wide, narrow)
             val restored = sampleImage(image)
             assertTrue("Pinching back should restore the fitted photo", differences(base, restored) < 12)
+
+            verticalSwipe(image, image.height() * -0.3f)
+            awaitNode { it.text?.toString() in setOf("Media type", "Medientyp") }
+            assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+            awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
+
+            val beforePull = sampleImage(image)
+            verticalSwipe(image, image.height() * 0.045f)
+            SystemClock.sleep(260)
+            assertTrue("A short pull should leave the photo open", differences(beforePull, sampleImage(image)) < 12)
+
+            verticalSwipe(image, image.height() * 0.33f, beforeRelease = {
+                assertTrue("The photo should move and shrink during the pull",
+                    differences(beforePull, sampleImage(image)) > 30)
+            })
+            awaitNode { it.text?.toString() in setOf("Demo library", "Demo-Mediathek") }
+            val returned = awaitNode { it.contentDescription?.toString() == "gPhoto-01.jpg" }
+            assertEquals(tile, returned)
         }
     }
 
@@ -151,6 +171,22 @@ class PhotoPinchTest {
         val point = floatArrayOf(bounds.exactCenterX())
         send(down, MotionEvent.ACTION_DOWN, bounds.exactCenterY(), point)
         send(down, MotionEvent.ACTION_UP, bounds.exactCenterY(), point)
+    }
+
+    private fun verticalSwipe(bounds: Rect, distance: Float, beforeRelease: () -> Unit = {}) {
+        val down = SystemClock.uptimeMillis()
+        val point = floatArrayOf(bounds.exactCenterX())
+        val y = bounds.exactCenterY() - distance / 2f
+        send(down, MotionEvent.ACTION_DOWN, y, point)
+        repeat(12) { step ->
+            SystemClock.sleep(12)
+            send(down, MotionEvent.ACTION_MOVE, y + distance * (step + 1) / 12, point)
+        }
+        try {
+            beforeRelease()
+        } finally {
+            send(down, MotionEvent.ACTION_UP, y + distance, point)
+        }
     }
 
     private fun pinch(bounds: Rect, from: Float, to: Float, beforeRelease: () -> Unit = {}) {

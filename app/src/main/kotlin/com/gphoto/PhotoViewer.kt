@@ -1,6 +1,11 @@
 package com.gphoto
 
+import android.graphics.Bitmap
 import android.text.format.Formatter
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,10 +30,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -39,6 +53,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
@@ -49,6 +64,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private val darkViewerColors = darkColorScheme(
@@ -87,6 +104,7 @@ internal fun PhotoViewer(
     darkTheme: Boolean,
     onSelect: (Photo) -> Unit,
     onClose: () -> Unit,
+    returnTarget: Rect?,
     onExport: (Photo) -> Unit,
     onCancelExport: () -> Unit,
     canMoveToTrash: (Photo) -> Boolean,
@@ -102,108 +120,197 @@ internal fun PhotoViewer(
     var trashCandidate by remember { mutableStateOf<Photo?>(null) }
     val navigationEnabled = state.busy == null && state.pendingExport == null
 
+    val density = LocalDensity.current
+    val dragRange = with(density) { 360.dp.toPx() }
+    var viewport by remember(photo.id) { mutableStateOf<Rect?>(null) }
+    var drag by remember(photo.id) { mutableFloatStateOf(0f) }
+    var returnProgress by remember { mutableFloatStateOf(0f) }
+    var returnBitmap by remember(photo.id) { mutableStateOf<Bitmap?>(null) }
+    var startBounds by remember(photo.id) { mutableStateOf<Rect?>(null) }
+    var closing by remember { mutableStateOf(false) }
+    var settle by remember { mutableStateOf<Job?>(null) }
+    var viewerOrigin by remember { mutableStateOf(Offset.Zero) }
+    val interactionEnabled = navigationEnabled && drag == 0f && !closing
+
+    fun pull(distance: Float) {
+        if (closing) return
+        settle?.cancel()
+        drag = distance.coerceAtLeast(0f)
+        if (drag == 0f) return
+        if (returnBitmap == null) {
+            val bitmap = previews.cached(library, photo, PreviewSize.Detail)
+                ?: previews.cached(library, photo, PreviewSize.Thumbnail)
+                ?: return
+            val area = viewport ?: return
+            if (area.width <= 0f || area.height <= 0f) return
+            returnBitmap = bitmap
+            startBounds = area.fit(bitmap)
+        }
+    }
+
+    fun finishPull(dismiss: Boolean) {
+        if (closing || drag == 0f) return
+        settle?.cancel()
+        if (dismiss) {
+            closing = true
+            settle = scope.launch {
+                animate(0f, 1f, animationSpec = tween(290, easing = FastOutSlowInEasing)) { progress, _ ->
+                    returnProgress = progress
+                }
+                onClose()
+            }
+        } else {
+            settle = scope.launch {
+                animate(drag, 0f, animationSpec = tween(190, easing = FastOutSlowInEasing)) { distance, _ ->
+                    drag = distance
+                }
+                returnBitmap = null
+                startBounds = null
+            }
+        }
+    }
+
     LaunchedEffect(pager.settledPage) {
         photos.getOrNull(pager.settledPage)?.takeUnless { it.id == selected.id }?.let(onSelect)
     }
 
     MaterialTheme(colorScheme = if (darkTheme) darkViewerColors else lightViewerColors) {
-        Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onClose, enabled = navigationEnabled) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
-                    }
-                    Column(Modifier.weight(1f).padding(start = 4.dp)) {
-                        Text(
-                            captureDate(photo, FormatStyle.MEDIUM) ?: photoTitle(photo),
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            stringResource(R.string.viewer_position, pager.currentPage + 1, photos.size),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                }
-
-                HorizontalPager(
-                    state = pager, key = { photos[it].id }, userScrollEnabled = navigationEnabled && !zoom.isZoomed,
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) { index ->
-                    val shown = photos[index]
-                    val current = shown.id == photo.id
-                    Box(
-                        Modifier.fillMaxSize().swipeUpForInfo(navigationEnabled && current && !zoom.isZoomed) { infoOpen = true }
-                            .padding(horizontal = 12.dp).clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainerLowest),
-                        contentAlignment = Alignment.Center,
+        Box(Modifier.fillMaxSize().pointerInput(Unit) {}.onGloballyPositioned {
+            viewerOrigin = it.boundsInRoot().topLeft
+        }) {
+            Surface(
+                color = MaterialTheme.colorScheme.background,
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    alpha = (1f - (drag / dragRange).coerceIn(0f, 1f) * 0.62f) * (1f - returnProgress)
+                },
+            ) {
+                Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (shown.isVideo) {
-                            VideoViewer(
-                                library, previews, shown,
-                                current = index == pager.settledPage,
-                                allowPlayback = !pager.isScrollInProgress && !infoOpen &&
-                                    trashCandidate == null && navigationEnabled,
+                        IconButton(onClick = onClose, enabled = interactionEnabled) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+                        }
+                        Column(Modifier.weight(1f).padding(start = 4.dp)) {
+                            Text(
+                                captureDate(photo, FormatStyle.MEDIUM) ?: photoTitle(photo),
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
-                        } else {
-                            Preview(previews, library, shown, PreviewSize.Detail, zoom = zoom.takeIf { current })
+                            Text(
+                                stringResource(R.string.viewer_position, pager.currentPage + 1, photos.size),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+
+                    HorizontalPager(
+                        state = pager, key = { photos[it].id }, userScrollEnabled = navigationEnabled && !zoom.isZoomed && !closing,
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                    ) { index ->
+                        val shown = photos[index]
+                        val current = shown.id == photo.id
+                        Box(
+                            Modifier.fillMaxSize().viewerVerticalSwipe(
+                                enabled = navigationEnabled && current && !zoom.isZoomed && !pager.isScrollInProgress &&
+                                    !infoOpen && trashCandidate == null,
+                                onInfo = { infoOpen = true },
+                                onPull = { if (!shown.isVideo && photo.id == selected.id) pull(it) },
+                                onRelease = { finishPull(it) },
+                            ).padding(horizontal = 12.dp)
+                                .onGloballyPositioned { if (current) viewport = it.boundsInRoot() }
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerLowest),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (shown.isVideo) {
+                                VideoViewer(
+                                    library, previews, shown,
+                                    current = index == pager.settledPage,
+                                    allowPlayback = !pager.isScrollInProgress && !infoOpen &&
+                                        trashCandidate == null && navigationEnabled,
+                                )
+                            } else {
+                                Box(Modifier.fillMaxSize().graphicsLayer {
+                                    alpha = if (current && drag > 0f && returnBitmap != null) 0f else 1f
+                                }) {
+                                    Preview(previews, library, shown, PreviewSize.Detail, zoom = zoom.takeIf { current })
+                                }
+                            }
+                        }
+                    }
+
+                    Filmstrip(photos, photo, library, previews, interactionEnabled) { index ->
+                        scope.launch { pager.animateScrollToPage(index) }
+                    }
+                    if (state.busy == Action.Export || state.busy == Action.Trash) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    if (state.exported) {
+                        Text(
+                            stringResource(R.string.export_done), color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                    }
+                    state.feedback?.let {
+                        Box(Modifier.padding(horizontal = 16.dp)) { FeedbackCard(it) }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val actionsEnabled = interactionEnabled && !pager.isScrollInProgress
+                        ViewerAction(
+                            icon = rememberVectorPainter(Icons.Outlined.Info),
+                            label = stringResource(R.string.viewer_info),
+                            enabled = actionsEnabled,
+                            onClick = { infoOpen = true },
+                        )
+                        when {
+                            state.busy == Action.Export -> ViewerAction(
+                                icon = rememberVectorPainter(Icons.Filled.Close),
+                                label = stringResource(R.string.cancel_export),
+                                enabled = true,
+                                onClick = onCancelExport,
+                            )
+                            !photo.isVideo -> ViewerAction(
+                                icon = painterResource(R.drawable.ic_download),
+                                label = stringResource(R.string.export),
+                                enabled = actionsEnabled,
+                                onClick = { onExport(photo) },
+                            )
+                        }
+                        if (state.busy != Action.Export && canMoveToTrash(photo)) {
+                            ViewerAction(
+                                icon = rememberVectorPainter(Icons.Outlined.Delete),
+                                label = stringResource(R.string.trash_action),
+                                enabled = actionsEnabled,
+                                onClick = { trashCandidate = photo },
+                            )
                         }
                     }
                 }
+            }
 
-                Filmstrip(photos, photo, library, previews, navigationEnabled) { index ->
-                    scope.launch { pager.animateScrollToPage(index) }
-                }
-                if (state.busy == Action.Export || state.busy == Action.Trash) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                }
-                if (state.exported) {
-                    Text(
-                        stringResource(R.string.export_done), color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            if (drag > 0f) {
+                val bitmap = returnBitmap
+                val origin = startBounds
+                if (bitmap != null && origin != null) {
+                    val pullFraction = (drag / dragRange).coerceIn(0f, 1f)
+                    val pulled = origin.scaled(1f - pullFraction * 0.34f).translate(Offset(0f, drag * 0.72f))
+                    val target = returnTarget?.takeIf { it.width > 0f && it.height > 0f }
+                        ?: pulled.scaled(0.35f)
+                    val bounds = pulled.interpolate(target, returnProgress).translate(-viewerOrigin)
+                    Image(
+                        remember(bitmap) { bitmap.asImageBitmap() }, contentDescription = null,
+                        modifier = Modifier.offset { IntOffset(bounds.left.roundToInt(), bounds.top.roundToInt()) }
+                            .requiredSize(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() })
+                            .clip(RoundedCornerShape(4.dp)),
+                        contentScale = ContentScale.Crop,
                     )
-                }
-                state.feedback?.let {
-                    Box(Modifier.padding(horizontal = 16.dp)) { FeedbackCard(it) }
-                }
-                Row(
-                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val actionsEnabled = navigationEnabled && !pager.isScrollInProgress
-                    ViewerAction(
-                        icon = rememberVectorPainter(Icons.Outlined.Info),
-                        label = stringResource(R.string.viewer_info),
-                        enabled = actionsEnabled,
-                        onClick = { infoOpen = true },
-                    )
-                    when {
-                        state.busy == Action.Export -> ViewerAction(
-                            icon = rememberVectorPainter(Icons.Filled.Close),
-                            label = stringResource(R.string.cancel_export),
-                            enabled = true,
-                            onClick = onCancelExport,
-                        )
-                        !photo.isVideo -> ViewerAction(
-                            icon = painterResource(R.drawable.ic_download),
-                            label = stringResource(R.string.export),
-                            enabled = actionsEnabled,
-                            onClick = { onExport(photo) },
-                        )
-                    }
-                    if (state.busy != Action.Export && canMoveToTrash(photo)) {
-                        ViewerAction(
-                            icon = rememberVectorPainter(Icons.Outlined.Delete),
-                            label = stringResource(R.string.trash_action),
-                            enabled = actionsEnabled,
-                            onClick = { trashCandidate = photo },
-                        )
-                    }
                 }
             }
         }
@@ -247,16 +354,42 @@ private fun ViewerAction(icon: Painter, label: String, enabled: Boolean, onClick
     }
 }
 
+private fun Rect.fit(bitmap: Bitmap): Rect {
+    val scale = minOf(width / bitmap.width, height / bitmap.height)
+    return Rect(center - Offset(bitmap.width * scale / 2f, bitmap.height * scale / 2f),
+        Size(bitmap.width * scale, bitmap.height * scale))
+}
+
+private fun Rect.scaled(scale: Float): Rect =
+    Rect(center - Offset(width * scale / 2f, height * scale / 2f), Size(width * scale, height * scale))
+
+private fun Rect.interpolate(to: Rect, fraction: Float): Rect =
+    Rect(topLeft + (to.topLeft - topLeft) * fraction, bottomRight + (to.bottomRight - bottomRight) * fraction)
+
 @Composable
-private fun Modifier.swipeUpForInfo(enabled: Boolean, onSwipeUp: () -> Unit): Modifier {
-    val latestAction by rememberUpdatedState(onSwipeUp)
+private fun Modifier.viewerVerticalSwipe(
+    enabled: Boolean,
+    onInfo: () -> Unit,
+    onPull: (Float) -> Unit,
+    onRelease: (Boolean) -> Unit,
+): Modifier {
+    val latestInfo by rememberUpdatedState(onInfo)
+    val latestPull by rememberUpdatedState(onPull)
+    val latestRelease by rememberUpdatedState(onRelease)
     return pointerInput(enabled) {
         if (!enabled) return@pointerInput
         var travel = 0f
         detectVerticalDragGestures(
             onDragStart = { travel = 0f },
-            onDragEnd = { if (travel < -44.dp.toPx()) latestAction() },
-        ) { _, delta -> travel += delta }
+            onDragEnd = {
+                if (travel < -44.dp.toPx()) latestInfo()
+                latestRelease(travel >= 84.dp.toPx())
+            },
+            onDragCancel = { latestRelease(false) },
+        ) { _, delta ->
+            travel += delta
+            latestPull(travel)
+        }
     }
 }
 

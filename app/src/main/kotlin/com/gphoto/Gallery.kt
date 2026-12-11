@@ -38,6 +38,9 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -170,6 +173,7 @@ private fun Modifier.galleryPinch(
 @Composable
 internal fun Gallery(
     state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, zoom: GalleryZoom,
+    onTileBounds: (Rect) -> Unit,
     onZoom: (GalleryZoom, Offset, Offset) -> Unit,
 ) {
     val locale = LocalConfiguration.current.locales[0]
@@ -234,6 +238,15 @@ internal fun Gallery(
             }
         }.filterNotNull().collect(model::fillVisibleGallery)
     }
+    val selectedKey = state.selected?.let { PHOTO_KEY_PREFIX + it.id }
+    LaunchedEffect(gridState, selectedKey, entries) {
+        if (selectedKey == null || gridState.layoutInfo.visibleItemsInfo.any { it.key == selectedKey }) return@LaunchedEffect
+        val index = entries.indexOfFirst { it.key == selectedKey }
+        if (index >= 0) {
+            val feedbackItems = if (state.feedback != null && state.marked.isEmpty()) 1 else 0
+            gridState.scrollToItem(index + feedbackItems)
+        }
+    }
     val gap = if (zoom.isOverview) 1.dp else 3.dp
     val background = MaterialTheme.colorScheme.background
     Box(
@@ -258,6 +271,7 @@ internal fun Gallery(
                 }
             },
             state = gridState,
+            userScrollEnabled = selectedKey == null,
             columns = GridCells.Adaptive(zoom.tileWidth.dp),
             contentPadding = PaddingValues(horizontal = gap, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(gap),
@@ -282,7 +296,10 @@ internal fun Gallery(
             ) { entry ->
                 when (entry) {
                     is GalleryEntry.Period -> GalleryDateLabel(entry.label)
-                    is GalleryEntry.Media -> GalleryTile(entry.photo, state, model, zoom)
+                    is GalleryEntry.Media -> GalleryTile(
+                        entry.photo, state, model, zoom,
+                        returnBounds = onTileBounds.takeIf { entry.key == selectedKey },
+                    )
                 }
             }
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -322,7 +339,10 @@ private fun GalleryDateLabel(label: String) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GalleryTile(photo: Photo, state: PhotoState, model: PhotoViewModel, zoom: GalleryZoom) {
+private fun GalleryTile(
+    photo: Photo, state: PhotoState, model: PhotoViewModel, zoom: GalleryZoom,
+    returnBounds: ((Rect) -> Unit)?,
+) {
     val radius = when (zoom) {
         GalleryZoom.Large -> 7.dp
         GalleryZoom.Standard -> 3.dp
@@ -331,10 +351,13 @@ private fun GalleryTile(photo: Photo, state: PhotoState, model: PhotoViewModel, 
     val selectionActive = state.marked.isNotEmpty()
     val marked = photo.id in state.marked
     Box(
-        Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(radius))
+        Modifier.fillMaxWidth().aspectRatio(1f)
+            .then(if (returnBounds == null) Modifier else Modifier.onGloballyPositioned { returnBounds(it.boundsInRoot()) }
+                .graphicsLayer { alpha = 0f })
+            .clip(RoundedCornerShape(radius))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .combinedClickable(
-                enabled = state.busy == null,
+                enabled = state.busy == null && state.selected == null,
                 onClickLabel = stringResource(if (selectionActive) R.string.selection_toggle else R.string.detail),
                 onLongClickLabel = stringResource(R.string.selection_toggle),
                 onLongClick = { model.toggleMarked(photo) },

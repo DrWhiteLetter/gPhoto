@@ -26,7 +26,7 @@ Ziehe in der Mediathek zwei Finger auseinander oder zusammen. Das Raster folgt d
 
 Ziehe zwei Finger auf einem geöffneten Foto auseinander oder zusammen, um es zu vergrößern oder zu verkleinern. Ein vergrößertes Foto lässt sich mit einem Finger verschieben.
 
-In der Bildansicht wechselst du per horizontalem Wisch oder Filmstreifen zum nächsten Foto. Wische auf dem Bild nach oben oder tippe auf das **Info-Symbol**, um die verfügbaren Metadaten zu sehen.
+In der Bildansicht wechselst du per horizontalem Wisch oder Filmstreifen zum nächsten Foto. Wische auf dem Bild nach oben oder tippe auf das **Info-Symbol**, um die verfügbaren Metadaten zu sehen. Ziehe ein Foto in Ausgangsgröße nach unten, um es zu schließen. Es wird beim Loslassen bis zu seiner Kachel in der Mediathek verkleinert.
 
 gPhoto hält Vorschauen im Arbeitsspeicher. Raster und Detailansicht haben getrennte, heapabhängige Budgets. Miniaturen bleiben zusätzlich im privaten App-Cache, auch wenn sie aus dem Arbeitsspeicher verdrängt wurden. Bei Bedarf liest gPhoto sie lokal. Der Dateicache ist auf 128 MiB und 2.500 Miniaturen begrenzt und gilt für die laufende Mediathek. Abmelden oder Aktualisieren leert den Cache. Abgelaufene iCloud-Medienlinks erneuert die App für das jeweilige Objekt.
 

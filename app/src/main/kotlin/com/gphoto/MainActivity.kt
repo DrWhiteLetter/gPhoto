@@ -34,8 +34,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -87,7 +91,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) {
     val state by model.state.collectAsStateWithLifecycle()
@@ -170,74 +174,80 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     }
     BackHandler(enabled = back != null) { back?.invoke() }
     val selected = state.selected
-    if (selected != null) {
-        DisposableEffect(window, darkTheme) {
-            val bars = WindowCompat.getInsetsController(window, window.decorView)
-            val lightStatus = bars.isAppearanceLightStatusBars
-            val lightNavigation = bars.isAppearanceLightNavigationBars
-            bars.isAppearanceLightStatusBars = !darkTheme
-            bars.isAppearanceLightNavigationBars = !darkTheme
-            onDispose {
-                bars.isAppearanceLightStatusBars = lightStatus
-                bars.isAppearanceLightNavigationBars = lightNavigation
-            }
-        }
-        PhotoViewer(
-            state = state, selected = selected, library = model.library, previews = model.previews, darkTheme = darkTheme,
-            onSelect = model::select,
-            onClose = { model.select(null) },
-            onExport = { photo ->
-                model.beginExport(photo)
-                picker.launch(null)
+    var returnTile by remember(selected?.id) { mutableStateOf<Rect?>(null) }
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = if (selected == null) Modifier else Modifier.clearAndSetSemantics { invisibleToUser() },
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = {
+                if (state.marked.isNotEmpty()) SelectionActions(state, model, onTrash = { confirmBatchTrash = true })
             },
-            onCancelExport = model::cancelExport,
-            canMoveToTrash = model.trash::canMoveToTrash,
-            onMoveToTrash = model::moveToTrash,
-        )
-        return
-    }
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            if (state.marked.isNotEmpty()) SelectionActions(state, model, onTrash = { confirmBatchTrash = true })
-        },
-        topBar = {
-            if (state.marked.isNotEmpty()) {
-                TopAppBar(
-                    title = { Text(pluralStringResource(R.plurals.selection_count, state.marked.size, state.marked.size)) },
-                    navigationIcon = {
-                        IconButton(onClick = model::clearMarked, enabled = state.busy == null) {
-                            Icon(Icons.Filled.Close, stringResource(R.string.selection_clear))
-                        }
-                    },
-                )
-            } else if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
-                LibraryHeader(state, model, gridZoom, onGridZoom = { changeZoom(it) })
-            } else {
-                TopAppBar(
-                    title = { Text(stringResource(if (state.screen == Screen.Verification) R.string.two_factor else R.string.app_name)) },
-                    navigationIcon = {
-                        if (state.screen == Screen.Login || state.screen == Screen.Verification) {
-                            IconButton(onClick = model::signOut, enabled = state.busy == null) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+            topBar = {
+                if (state.marked.isNotEmpty()) {
+                    TopAppBar(
+                        title = { Text(pluralStringResource(R.plurals.selection_count, state.marked.size, state.marked.size)) },
+                        navigationIcon = {
+                            IconButton(onClick = model::clearMarked, enabled = state.busy == null) {
+                                Icon(Icons.Filled.Close, stringResource(R.string.selection_clear))
                             }
-                        }
-                    },
-                )
-            }
-        },
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            state.busy?.let { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            if (state.marked.isNotEmpty()) {
-                state.feedback?.let { Box(Modifier.padding(12.dp)) { FeedbackCard(it) } }
-            }
-            when (state.screen) {
-                Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
-                Screen.Demo, Screen.Cloud -> Gallery(state, model, gridState, gridZoom) { target, focus, destination ->
-                    changeZoom(target, focus, destination)
+                        },
+                    )
+                } else if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
+                    LibraryHeader(state, model, gridZoom, onGridZoom = { changeZoom(it) })
+                } else {
+                    TopAppBar(
+                        title = { Text(stringResource(if (state.screen == Screen.Verification) R.string.two_factor else R.string.app_name)) },
+                        navigationIcon = {
+                            if (state.screen == Screen.Login || state.screen == Screen.Verification) {
+                                IconButton(onClick = model::signOut, enabled = state.busy == null) {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+                                }
+                            }
+                        },
+                    )
+                }
+            },
+        ) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                state.busy?.let { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                if (state.marked.isNotEmpty()) {
+                    state.feedback?.let { Box(Modifier.padding(12.dp)) { FeedbackCard(it) } }
+                }
+                when (state.screen) {
+                    Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
+                    Screen.Demo, Screen.Cloud -> Gallery(
+                        state, model, gridState, gridZoom,
+                        onTileBounds = { returnTile = it },
+                        onZoom = { target, focus, destination -> changeZoom(target, focus, destination) },
+                    )
                 }
             }
+        }
+        if (selected != null) {
+            DisposableEffect(window, darkTheme) {
+                val bars = WindowCompat.getInsetsController(window, window.decorView)
+                val lightStatus = bars.isAppearanceLightStatusBars
+                val lightNavigation = bars.isAppearanceLightNavigationBars
+                bars.isAppearanceLightStatusBars = !darkTheme
+                bars.isAppearanceLightNavigationBars = !darkTheme
+                onDispose {
+                    bars.isAppearanceLightStatusBars = lightStatus
+                    bars.isAppearanceLightNavigationBars = lightNavigation
+                }
+            }
+            PhotoViewer(
+                state = state, selected = selected, library = model.library, previews = model.previews, darkTheme = darkTheme,
+                onSelect = model::select,
+                onClose = { model.select(null) },
+                returnTarget = returnTile,
+                onExport = { photo ->
+                    model.beginExport(photo)
+                    picker.launch(null)
+                },
+                onCancelExport = model::cancelExport,
+                canMoveToTrash = model.trash::canMoveToTrash,
+                onMoveToTrash = model::moveToTrash,
+            )
         }
     }
 }
