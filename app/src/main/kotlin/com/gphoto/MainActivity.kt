@@ -64,7 +64,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gphoto.core.ApplePhase
 import com.gphoto.core.FailureReason
 import com.gphoto.core.Photo
-import com.gphoto.core.PhotoDateRange
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
 import java.text.NumberFormat
@@ -72,8 +71,6 @@ import java.time.LocalDate
 import java.time.ZoneId
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val photos by viewModels<PhotoViewModel>()
@@ -109,22 +106,16 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val incoming by model.incomingPhotos.collectAsStateWithLifecycle()
     UploadDialog(incoming, state, model)
     val libraryGridState = key(state.screen) { rememberLazyGridState() }
-    val yearGridState = key(state.screen) { rememberLazyGridState() }
     val searchGridState = rememberLazyGridState()
     var gridZoom by rememberSaveable { mutableStateOf(GalleryZoom.Standard) }
+    var openedYear by rememberSaveable(state.screen) { mutableStateOf(false) }
     val zoom = if (state.search == null) gridZoom else GalleryZoom.Standard
-    val gridState = when {
-        state.search != null -> searchGridState
-        zoom == GalleryZoom.Years -> yearGridState
-        else -> libraryGridState
-    }
+    val gridState = if (state.search == null) libraryGridState else searchGridState
     val context = LocalContext.current
     val options = remember(context) { context.getSharedPreferences("library-display", Context.MODE_PRIVATE) }
     var originalAspect by remember { mutableStateOf(options.getBoolean("original-aspect", false)) }
     var hideScreenshots by remember { mutableStateOf(options.getBoolean("hide-screenshots", false)) }
     var jumpYear by rememberSaveable { mutableStateOf<Int?>(null) }
-    var pendingYearZoom by rememberSaveable { mutableStateOf<GalleryZoom?>(null) }
-    var yearAnchor by rememberSaveable { mutableStateOf<Int?>(null) }
     val locale = LocalConfiguration.current.locales[0]
     val zone = ZoneId.systemDefault()
     val rawPhotos = state.visiblePage.photos
@@ -132,75 +123,26 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val photos = remember(rawPhotos, showScreenshots) {
         if (showScreenshots) rawPhotos else rawPhotos.filterNot { it.metadata.isScreenshot }
     }
-    val span = state.years.span
-    val locallyDatedPhotos = if (zoom == GalleryZoom.Years && span == null) photos else emptyList()
-    val localYears by key(state.screen) {
-        produceState(emptyList<GalleryEntry.Year>(), locallyDatedPhotos, zone) {
-            value = withContext(Dispatchers.Default) { knownYearEntries(locallyDatedPhotos, zone) }
-        }
-    }
-    val years = remember(span, localYears) { span?.years?.map(GalleryEntry::Year) ?: localYears }
-    val entries = remember(photos, zoom, locale, years) {
-        if (zoom == GalleryZoom.Years) years else galleryEntries(photos, zoom, locale)
-    }
-    val fetchYears = zoom == GalleryZoom.Years && state.screen in listOf(Screen.Cloud, Screen.Demo) &&
-        state.canBrowse && !state.years.loaded
-    LaunchedEffect(fetchYears, state.screen, zone) {
-        if (fetchYears) model.loadYearOverview(zone)
-    }
-    LaunchedEffect(entries, yearAnchor, state.years.loaded) {
-        val year = yearAnchor ?: return@LaunchedEffect
-        if (zoom != GalleryZoom.Years) return@LaunchedEffect
-        if (!state.years.loaded) return@LaunchedEffect
-        val index = entries.indexOfFirst { it is GalleryEntry.Year && it.value == year }
-        val feedback = if (state.feedback != null) 1 else 0
-        if (index >= 0) yearGridState.requestScrollToItem(index + feedback)
-        yearAnchor = null
-    }
+    val entries = remember(photos, zoom, locale, zone) { galleryEntries(photos, zoom, locale, zone) }
 
     fun anchorPhoto(photoId: String, targetZoom: GalleryZoom) {
-        val targetEntries = if (targetZoom == zoom) entries else galleryEntries(photos, targetZoom, locale)
+        val targetEntries = if (targetZoom == zoom) entries else galleryEntries(photos, targetZoom, locale, zone)
         val index = targetEntries.indexOfFirst { it is GalleryEntry.Media && it.photo.id == photoId }
         val heading = index > 0 && targetEntries[index - 1] is GalleryEntry.Period
         libraryGridState.requestScrollToItem((index - (if (heading) 1 else 0)).coerceAtLeast(0) + state.gridLeadingItems)
         gridZoom = targetZoom
     }
 
-    fun openYear(year: Int, targetZoom: GalleryZoom = GalleryZoom.Months) {
-        if (state.busy != null) return
-        val firstInYear = rawPhotos.indexOfFirst { it.captureYear(zone) == year }
-        val knownBoundary = if (firstInYear == 0) state.pageStart == 0L
-        else firstInYear > 0 && rawPhotos[firstInYear - 1].captureYear(zone) != null
-        val firstVisible = photos.firstOrNull { it.captureYear(zone) == year }
-        if (knownBoundary && firstVisible != null) {
-            anchorPhoto(firstVisible.id, targetZoom)
-            return
-        }
-        val date = LocalDate.of(year, 1, 1)
-        pendingYearZoom = targetZoom
-        model.jumpTo(PhotoDateRange(date.atStartOfDay(zone).toInstant(), date.plusYears(1).atStartOfDay(zone).toInstant()))
-    }
-
     val density = LocalDensity.current
     fun changeZoom(target: GalleryZoom, focus: Offset = Offset.Unspecified, destination: Offset = focus) {
         if (target == gridZoom || state.search != null) return
+        openedYear = false
         val anchor = gridState.layoutInfo.visibleItemsInfo.galleryAnchor(focus)
-        if (target == GalleryZoom.Years) {
-            yearAnchor = photos.firstOrNull { it.galleryKey == anchor?.key }?.captureYear(zone)
-            gridZoom = target
-            return
-        }
-        if (gridZoom == GalleryZoom.Years) {
-            val year = entries.filterIsInstance<GalleryEntry.Year>().firstOrNull { it.key == anchor?.key }?.value
-            if (focus != Offset.Unspecified && year != null) openYear(year, target)
-            else gridZoom = target
-            return
-        }
         if (focus == Offset.Unspecified && !gridState.canScrollBackward) {
             gridState.requestScrollToItem(0)
         } else {
             if (anchor != null) {
-                val index = galleryEntries(photos, target, locale).indexOfFirst { it.key == anchor.key }
+                val index = galleryEntries(photos, target, locale, zone).indexOfFirst { it.key == anchor.key }
                 if (index >= 0) {
                     val anchorY = if (focus == Offset.Unspecified) anchor.offset.y else {
                         val fraction = ((focus.y - anchor.offset.y) / anchor.size.height).coerceIn(0f, 1f)
@@ -221,23 +163,21 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
         gridZoom = target
     }
     fun openPeriod(photoId: String) {
-        anchorPhoto(photoId, GalleryZoom.Standard)
+        openedYear = zoom == GalleryZoom.Years
+        anchorPhoto(photoId, if (openedYear) GalleryZoom.Months else GalleryZoom.Standard)
     }
     LaunchedEffect(state.dateTarget, state.busy) {
         if (state.busy != null) return@LaunchedEffect
         val target = state.dateTarget
         if (target != null) {
-            val targetZoom = pendingYearZoom ?: zoom
-            if (targetZoom != GalleryZoom.Years) anchorPhoto(target, targetZoom)
+            anchorPhoto(target, zoom)
             model.consumeDateTarget()
         }
-        if (state.dateRequest == null) pendingYearZoom = null
     }
     val initialJumpYear = jumpYear
     if (initialJumpYear != null && state.search == null && state.screen in listOf(Screen.Demo, Screen.Cloud)) {
         LibraryDateDialog(initialJumpYear, enabled = state.busy == null, onDismiss = { jumpYear = null }, onJump = { period ->
             jumpYear = null
-            if (zoom == GalleryZoom.Years) pendingYearZoom = GalleryZoom.Months
             model.jumpTo(period)
         })
     }
@@ -288,6 +228,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
         state.marked.isNotEmpty() -> if (state.busy == Action.Share) model::cancelShare else model::clearMarked
         state.search != null -> model::closeSearch
         state.busy == Action.DateJump -> model::cancelLibraryLookup
+        openedYear -> ({ changeZoom(GalleryZoom.Years) })
         state.screen == Screen.Demo -> model::leaveDemo
         state.screen in listOf(Screen.Login, Screen.Verification) -> model::signOut
         else -> null
@@ -340,8 +281,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                             LibraryNavigation(gridZoom, state.canBrowse, state.busy == null, { changeZoom(it) }) {
                                 val anchor = gridState.layoutInfo.visibleItemsInfo.galleryAnchor(Offset.Unspecified)
                                 val photo = photos.firstOrNull { it.galleryKey == anchor?.key }
-                                jumpYear = entries.filterIsInstance<GalleryEntry.Year>()
-                                    .firstOrNull { it.key == anchor?.key }?.value ?: photo?.captureYear(zone)
+                                jumpYear = photo?.captureYear(zone)
                                     ?: LocalDate.now().year
                             }
                         }
@@ -383,8 +323,6 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                         onTileBounds = { returnTile = it },
                         onZoom = { target, focus, destination -> changeZoom(target, focus, destination) },
                         onOpenPeriod = ::openPeriod,
-                        onOpenYear = { openYear(it) },
-                        onRetryYears = model::resetYearOverview,
                     )
                 }
             }

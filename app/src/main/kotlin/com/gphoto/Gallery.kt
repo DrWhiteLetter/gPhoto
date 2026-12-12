@@ -54,8 +54,6 @@ import androidx.compose.ui.unit.dp
 import com.gphoto.core.FailureReason
 import com.gphoto.core.Photo
 import com.gphoto.core.PreviewSize
-import java.text.NumberFormat
-import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -70,13 +68,12 @@ internal enum class GalleryZoom(val tileWidth: Int, val title: Int, val datePatt
     Large(116, R.string.library_large_tiles),
     Standard(72, R.string.library_standard_tiles),
     Months(34, R.string.library_month_grid, "yMMM"),
-    Years(144, R.string.library_year_grid);
+    Years(27, R.string.library_year_grid, "y");
 
     val isOverview get() = datePattern != null
 }
 
 private const val PHOTO_KEY_PREFIX = "photo:"
-private const val YEAR_KEY_PREFIX = "year:"
 private const val GALLERY_FOOTER_KEY = "gallery-footer"
 internal val Photo.galleryKey get() = PHOTO_KEY_PREFIX + id
 
@@ -119,28 +116,24 @@ internal sealed interface GalleryEntry {
     data class Period(val firstPhotoId: String, val label: String) : GalleryEntry {
         override val key = "period:$firstPhotoId"
     }
-
-    data class Year(val value: Int) : GalleryEntry {
-        override val key = "$YEAR_KEY_PREFIX$value"
-    }
 }
 
 internal fun Photo.captureYear(zone: ZoneId): Int? =
     metadata.capturedAt?.atZone(zone)?.year?.takeIf { it in 1..9999 }
 
-internal fun knownYearEntries(photos: List<Photo>, zone: ZoneId): List<GalleryEntry.Year> =
-    photos.asSequence().mapNotNull { it.captureYear(zone) }.distinct().map(GalleryEntry::Year).toList()
-
-internal fun galleryEntries(photos: List<Photo>, zoom: GalleryZoom, locale: Locale): List<GalleryEntry> {
+internal fun galleryEntries(
+    photos: List<Photo>, zoom: GalleryZoom, locale: Locale, zone: ZoneId = ZoneId.systemDefault(),
+): List<GalleryEntry> {
     val pattern = zoom.datePattern ?: return photos.map(GalleryEntry::Media)
     val formatter = DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, pattern), locale)
-    val zone = ZoneId.systemDefault()
+    val groupByYear = zoom == GalleryZoom.Years
     return buildList {
-        var previousPeriod: YearMonth? = null
+        var previousPeriod: Int? = null
         photos.forEach { photo ->
-            val period = photo.metadata.capturedAt?.atZone(zone)?.let(YearMonth::from)
-            if (period != null) {
-                if (period != previousPeriod) add(GalleryEntry.Period(photo.id, formatter.format(period)))
+            val date = photo.metadata.capturedAt?.atZone(zone)
+            if (date != null) {
+                val period = if (groupByYear) date.year else date.year * 12 + date.monthValue
+                if (period != previousPeriod) add(GalleryEntry.Period(photo.id, formatter.format(date)))
                 previousPeriod = period
             }
             add(GalleryEntry.Media(photo))
@@ -151,7 +144,7 @@ internal fun galleryEntries(photos: List<Photo>, zoom: GalleryZoom, locale: Loca
 internal fun List<LazyGridItemInfo>.galleryAnchor(focus: Offset): LazyGridItemInfo? {
     val photos = filter {
         val key = it.key as? String
-        key != null && (key.startsWith(PHOTO_KEY_PREFIX) || key.startsWith(YEAR_KEY_PREFIX))
+        key != null && key.startsWith(PHOTO_KEY_PREFIX)
     }
     if (focus == Offset.Unspecified) return photos.firstOrNull()
     return photos.minByOrNull { item ->
@@ -228,13 +221,9 @@ internal fun Gallery(
     onTileBounds: (Rect) -> Unit,
     onZoom: (GalleryZoom, Offset, Offset) -> Unit,
     onOpenPeriod: (String) -> Unit,
-    onOpenYear: (Int) -> Unit,
-    onRetryYears: () -> Unit,
 ) {
     val latestState by rememberUpdatedState(state)
     val latestEntries by rememberUpdatedState(entries)
-    val years = zoom == GalleryZoom.Years
-    val latestYears by rememberUpdatedState(years)
     val visibleKeys = remember(gridState) {
         derivedStateOf { gridState.layoutInfo.visibleItemsInfo.mapTo(HashSet()) { it.key } }
     }
@@ -284,19 +273,21 @@ internal fun Gallery(
         snapshotFlow {
             val current = latestState
             val layout = gridState.layoutInfo
-            val visibleEnd = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val visible = layout.visibleItemsInfo
+            val visibleEnd = visible.lastOrNull()?.index ?: -1
+            val prefetchDistance = (visible.size / 3).coerceIn(3, model.library.pageSize)
             current.visiblePage.nextCursor?.takeIf {
-                !latestYears && current.canAutoLoad && current.busy == null && current.feedback == null && current.selected == null &&
+                current.canAutoLoad && current.busy == null && current.feedback == null && current.selected == null &&
                     current.marked.isEmpty() && current.dateTarget == null &&
                     layout.totalItemsCount == latestEntries.size + current.gridLeadingItems + 1 &&
-                    visibleEnd >= (layout.totalItemsCount - 3).coerceAtLeast(0)
+                    visibleEnd >= (layout.totalItemsCount - prefetchDistance).coerceAtLeast(0)
             }
         }.filterNotNull().collect(model::loadNearEnd)
     }
     LaunchedEffect(gridState, model) {
         snapshotFlow {
             val current = latestState
-            if (latestYears || current.screen != Screen.Cloud || current.cachedGallery || current.search != null ||
+            if (current.screen != Screen.Cloud || current.cachedGallery || current.search != null ||
                 current.selected != null || current.marked.isNotEmpty() ||
                 current.busy != null && current.busy != Action.Prefetch
             ) {
@@ -314,7 +305,7 @@ internal fun Gallery(
         }
     }
     LaunchedEffect(gridState, state.cachedGallery) {
-        if (state.cachedGallery && !years) gridState.requestScrollToItem(0)
+        if (state.cachedGallery) gridState.requestScrollToItem(0)
     }
     val selectedKey = state.selected?.galleryKey
     LaunchedEffect(gridState, selectedKey, entries) {
@@ -339,8 +330,7 @@ internal fun Gallery(
         val columns = ((available + gapPixels) / (minTile + gapPixels)).coerceAtLeast(1)
         val tileWidth = ((available + gapPixels) / columns - gapPixels).coerceAtLeast(1)
         val source = model.library
-        LaunchedEffect(gridState, model, source, years, columns, tileWidth, originalAspect) {
-            if (years) return@LaunchedEffect
+        LaunchedEffect(gridState, model, source, columns, tileWidth, originalAspect) {
             snapshotFlow {
                 val current = latestState
                 val layout = gridState.layoutInfo
@@ -398,15 +388,11 @@ internal fun Gallery(
                             Button(onClick = model::approve, enabled = state.busy == null) {
                                 Text(stringResource(R.string.approve))
                             }
-                        } else if (years) {
-                            TextButton(onClick = model::retryGallery, enabled = state.busy == null) {
-                                Text(stringResource(R.string.retry))
-                            }
                         }
                     }
                 }
             }
-            if (!years && state.hasPreviousPage) {
+            if (state.hasPreviousPage) {
                 item(key = "gallery-previous", span = { GridItemSpan(maxLineSpan) }) {
                     if (state.marked.isEmpty()) {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -423,7 +409,6 @@ internal fun Gallery(
                 contentType = {
                     when (it) {
                         is GalleryEntry.Period -> "period"
-                        is GalleryEntry.Year -> "year"
                         is GalleryEntry.Media -> "media"
                     }
                 },
@@ -431,9 +416,6 @@ internal fun Gallery(
                 when (entry) {
                     is GalleryEntry.Period -> GalleryDateLabel(entry.label, state.canBrowse && state.marked.isEmpty()) {
                         onOpenPeriod(entry.firstPhotoId)
-                    }
-                    is GalleryEntry.Year -> YearTile(entry.value, state.canBrowse && state.busy == null) {
-                        onOpenYear(entry.value)
                     }
                     is GalleryEntry.Media -> GalleryTile(
                         entry.photo, state, model, zoom, originalAspect,
@@ -443,14 +425,7 @@ internal fun Gallery(
                     )
                 }
             }
-            if (years) {
-                item(key = "year-footer", span = { GridItemSpan(maxLineSpan) }) {
-                    YearOverviewStatus(state, entries.isEmpty(), onRetryYears, onApprove = {
-                        onRetryYears()
-                        model.approve()
-                    })
-                }
-            } else item(key = GALLERY_FOOTER_KEY, span = { GridItemSpan(maxLineSpan) }) {
+            item(key = GALLERY_FOOTER_KEY, span = { GridItemSpan(maxLineSpan) }) {
                 Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
                     when {
                         state.cachedGallery && state.feedback == null -> Unit
@@ -468,46 +443,6 @@ internal fun Gallery(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun YearTile(year: Int, enabled: Boolean, onClick: () -> Unit) {
-    val locale = LocalConfiguration.current.locales[0]
-    val label = remember(year, locale) {
-        NumberFormat.getIntegerInstance(locale).apply { isGroupingUsed = false }.format(year)
-    }
-    OutlinedCard(
-        onClick = onClick, enabled = enabled,
-        modifier = Modifier.fillMaxWidth().padding(4.dp),
-    ) {
-        Box(
-            Modifier.fillMaxWidth().heightIn(min = 70.dp).padding(horizontal = 12.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(label, style = MaterialTheme.typography.headlineSmall)
-        }
-    }
-}
-
-@Composable
-private fun YearOverviewStatus(state: PhotoState, empty: Boolean, onRetryYears: () -> Unit, onApprove: () -> Unit) {
-    val feedback = state.years.feedback
-    when {
-        !state.years.loaded -> Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-            LinearProgressIndicator(Modifier.widthIn(max = 160.dp).fillMaxWidth())
-        }
-        feedback != null && state.feedback == null -> Column(Modifier.fillMaxWidth().padding(12.dp)) {
-            FeedbackCard(feedback)
-            if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
-                TextButton(onClick = onApprove) { Text(stringResource(R.string.approve)) }
-            } else {
-                TextButton(onClick = onRetryYears) { Text(stringResource(R.string.retry)) }
-            }
-        }
-        empty && state.feedback == null -> Text(
-            stringResource(R.string.library_no_years), Modifier.padding(12.dp),
-        )
     }
 }
 

@@ -69,7 +69,6 @@
     <string name="library_standard_tiles">Standardraster</string>
     <string name="library_month_grid">Monatsübersicht</string>
     <string name="library_year_grid">Jahresübersicht</string>
-    <string name="library_no_years">Noch keine Objekte mit Aufnahmedatum. Über den Kalender kannst du zu einem Jahr springen.</string>
     <string name="library_all">Alle</string>
     <string name="library_years">Jahre</string>
     <string name="library_months">Monate</string>

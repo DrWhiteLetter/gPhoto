@@ -11,7 +11,12 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.gphoto.core.Photo
+import com.gphoto.core.PhotoMetadata
 import java.io.File
+import java.time.Instant
+import java.time.ZoneOffset
+import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Assume.assumeFalse
 import org.junit.Test
@@ -21,6 +26,24 @@ import org.junit.runner.RunWith
 class PhotoPinchTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val automation get() = instrumentation.uiAutomation
+
+    @Test
+    fun yearGridOnlyAddsHeadingsForDatedPhotosItContains() {
+        val photos = listOf(
+            Photo(
+                "old", null, "image/jpeg",
+                metadata = PhotoMetadata(capturedAt = Instant.parse("2021-12-01T00:00:00Z")),
+            ),
+            Photo("undated", null, "image/jpeg"),
+            Photo(
+                "new", null, "image/jpeg",
+                metadata = PhotoMetadata(capturedAt = Instant.parse("2026-02-01T00:00:00Z")),
+            ),
+        )
+        val entries = galleryEntries(photos, GalleryZoom.Years, Locale.GERMANY, ZoneOffset.UTC)
+        assertEquals(listOf("2021", "2026"), entries.filterIsInstance<GalleryEntry.Period>().map { it.label })
+        assertEquals(photos, entries.filterIsInstance<GalleryEntry.Media>().map { it.photo })
+    }
 
     @Test
     fun pinchZoomsInAndBackOutInTheDemoPhotoViewer() {
@@ -93,11 +116,11 @@ class PhotoPinchTest {
             firstPhoto { it < standard }
 
             step(out = true)
-            val year = awaitLabel("2026")
+            awaitLabel("2026")
             awaitLabel("2025")
-            assertFalse(visibleNodes().any { it.contentDescription?.toString()?.endsWith(".jpg") == true })
+            firstPhoto { it < standard }
 
-            pinch(year, year.width() * 0.1f, year.width() * 0.29f)
+            step(out = false)
             awaitMonthLabel()
             step(out = false)
             firstPhoto { it == standard }
@@ -108,19 +131,28 @@ class PhotoPinchTest {
     }
 
     @Test
-    fun tappingYearOpensItsMonthsWithoutComposingPhotoTilesInTheYearsView() {
+    fun tappingAndReopeningYearKeepsTheLoadedPhotosWithoutSearchingAgain() {
         val context = instrumentation.targetContext
         assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             openDemo(scenario)
             awaitLabel("gPhoto-01.jpg")
             tap(awaitLabel("Years", "Jahre"))
-            val earlierYear = awaitLabel("2025")
-            assertFalse(visibleNodes().any { it.contentDescription?.toString()?.endsWith(".jpg") == true })
-            assertFalse(visibleNodes().any { it.text?.toString() in setOf("Load more", "Mehr laden") })
-            tap(earlierYear)
-            awaitNode { node -> node.text?.toString()?.let { "2025" in it && it.any(Char::isLetter) } == true }
             awaitLabel("gPhoto-11.jpg")
+            repeat(2) {
+                tap(awaitLabel("2025"))
+                awaitNode { node -> node.text?.toString()?.let { "2025" in it && it.any(Char::isLetter) } == true }
+                awaitLabel("gPhoto-11.jpg")
+                scenario.onActivity { activity ->
+                    val state = ViewModelProvider(activity)[PhotoViewModel::class.java].state.value
+                    assertEquals(0L, state.pageStart)
+                    assertNull(state.dateRequest)
+                    assertNotEquals(Action.DateJump, state.busy)
+                }
+                assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+                awaitLabel("2025")
+                awaitLabel("gPhoto-11.jpg")
+            }
         }
     }
 
