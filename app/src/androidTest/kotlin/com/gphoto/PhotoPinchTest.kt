@@ -139,6 +139,12 @@ class PhotoPinchTest {
             awaitLabel("gPhoto-01.jpg")
             tap(awaitLabel("Years", "Jahre"))
             awaitLabel("gPhoto-11.jpg")
+            assertTrue(awaitLabel("2025").centerY() < awaitLabel("2026").centerY())
+            tap(awaitLabel("Months", "Monate"))
+            awaitLabel("gPhoto-01.jpg")
+            tap(awaitLabel("All", "Alle"))
+            awaitLabel("gPhoto-01.jpg")
+            tap(awaitLabel("Years", "Jahre"))
             repeat(2) {
                 tap(awaitLabel("2025"))
                 awaitNode { node -> node.text?.toString()?.let { "2025" in it && it.any(Char::isLetter) } == true }
@@ -178,12 +184,17 @@ class PhotoPinchTest {
             setField("2025")
             tap(awaitLabel("Jump", "Springen"))
             awaitLabel("gPhoto-11.jpg")
-            assertFalse(visibleNodes().any { it.contentDescription?.toString() == "gPhoto-01.jpg" })
             tap(awaitLabel("Jump to date", "Zu Datum springen"))
             setField("1901")
             tap(awaitLabel("Jump", "Springen"))
             awaitLabel("No photos or videos in this period.", "Keine Fotos oder Videos in diesem Zeitraum.")
             awaitLabel("gPhoto-11.jpg")
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            awaitLabel("gPhoto-01.jpg")
+            tap(awaitLabel("Years", "Jahre"))
+            assertTrue(awaitLabel("2025").centerY() < awaitLabel("2026").centerY())
         }
     }
 

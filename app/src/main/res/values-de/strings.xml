@@ -79,7 +79,6 @@
     <string name="library_jumping">Zeitraum wird gesucht …</string>
     <string name="library_loading">Objekte werden geladen …</string>
     <string name="library_no_date_matches">Keine Fotos oder Videos in diesem Zeitraum.</string>
-    <string name="library_previous">Vorherige Objekte laden</string>
     <string name="library_search">Suchen</string>
     <string name="library_close_search">Suche schließen</string>
     <string name="library_search_label">Dateiname oder Datum</string>

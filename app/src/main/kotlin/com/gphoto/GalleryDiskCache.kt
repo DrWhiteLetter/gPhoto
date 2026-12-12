@@ -36,7 +36,7 @@ internal class GalleryDiskCache(directory: File) {
 
     class Account(internal val directory: File) {
         private val thumbnails = File(directory, "thumbnails")
-        private val snapshot = AtomicFile(File(directory, "viewport.json"))
+        private val snapshot = AtomicFile(File(directory, "newest-photos.json"))
         private var valid = true
         private var diskBytes = 0L
         private val entries = lazy {
@@ -150,7 +150,11 @@ internal class GalleryDiskCache(directory: File) {
 
         @Synchronized
         fun writeSnapshot(viewport: GallerySnapshot) {
-            if (!valid || viewport.photos.isEmpty()) return
+            if (!valid) return
+            if (viewport.photos.isEmpty()) {
+                snapshot.delete()
+                return
+            }
             val items = JSONArray()
             viewport.photos.take(MAX_SNAPSHOT_PHOTOS).forEach { items.put(writePhoto(it)) }
             val bytes = JSONObject().put("rank", viewport.startRank).put("photos", items).toString().encodeToByteArray()

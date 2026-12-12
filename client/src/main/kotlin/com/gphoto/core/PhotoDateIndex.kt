@@ -18,9 +18,13 @@ internal class PhotoDateIndex private constructor(private val buckets: List<Buck
         return if (first in 1..9999 && last in 1..9999) PhotoYearSpan(first, last) else null
     }
 
-    fun hint(period: PhotoDateRange): RankHint? {
-        val bucket = buckets.firstOrNull { it.endExclusive > period.start && it.start < period.endExclusive } ?: return null
-        return RankHint(bucket.firstRank, minOf(bucket.endRankExclusive, buckets.last().endRankExclusive - 1))
+    fun hint(period: PhotoDateRange, newestFirst: Boolean = false): RankHint? {
+        val order = if (newestFirst) buckets.asReversed() else buckets
+        val bucket = order.firstOrNull { it.endExclusive > period.start && it.start < period.endExclusive } ?: return null
+        val count = buckets.last().endRankExclusive
+        val start = if (newestFirst) count - bucket.endRankExclusive else bucket.firstRank
+        val end = if (newestFirst) count - bucket.firstRank else bucket.endRankExclusive
+        return RankHint(start, minOf(end, count - 1))
     }
 
     private data class CountedBucket(val start: Long, val count: Long)

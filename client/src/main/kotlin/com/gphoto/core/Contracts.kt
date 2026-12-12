@@ -27,7 +27,10 @@ enum class SessionState { SignedOut, ReauthenticationRequired, Restored }
 interface PhotoLibrary {
     val pageSize: Int
     suspend fun page(cursor: Long, limit: Int = pageSize): PhotoPage
-    suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? = scanForDate(period)
+    /** Rank zero is the newest end of the browsing order. */
+    suspend fun browsePage(cursor: Long, limit: Int = pageSize): PhotoPage = page(cursor, limit)
+    suspend fun findBrowseDate(period: PhotoDateRange): DatedPhotoPage? = findDate(period)
+    suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? = scanForDate(period) { page(it) }
     suspend fun yearSpan(zone: ZoneId): PhotoYearSpan? = null
     suspend fun preview(photo: Photo, size: PreviewSize): ByteArray?
     suspend fun download(photo: Photo, destination: OutputStream)
@@ -46,10 +49,12 @@ data class PhotoDateRange(val start: Instant, val endExclusive: Instant) {
 
 data class DatedPhotoPage(val startCursor: Long, val page: PhotoPage, val firstMatch: Photo)
 
-internal suspend fun PhotoLibrary.scanForDate(period: PhotoDateRange): DatedPhotoPage? {
+internal suspend fun scanForDate(
+    period: PhotoDateRange, load: suspend (Long) -> PhotoPage,
+): DatedPhotoPage? {
     var cursor = 0L
     while (true) {
-        val page = page(cursor)
+        val page = load(cursor)
         val match = page.photos.firstOrNull { it.metadata.capturedAt in period }
         if (match != null) return DatedPhotoPage(cursor, page, match)
         cursor = page.nextCursor?.takeIf { it > cursor } ?: return null

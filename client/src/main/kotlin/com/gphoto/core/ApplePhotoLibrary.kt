@@ -24,6 +24,8 @@ class ApplePhotoLibrary(private val client: AppleClient) :
 
     private val dateIndexLock = Mutex()
     private var cachedDateIndex: CachedDateIndex? = null
+    private val browseOrderLock = Mutex()
+    @Volatile private var browseOrder: Pair<AppleClient.Services, Boolean>? = null
 
     suspend fun checkPhotoAccess() = client.checkPhotoAccess()
 
@@ -34,20 +36,54 @@ class ApplePhotoLibrary(private val client: AppleClient) :
 
     override suspend fun requestPhotoAccess() = client.requestPhotoAccess()
 
-    private suspend fun rankedRecords(cursor: Long, limit: Int, keys: List<String>) =
+    private suspend fun rankedRecords(cursor: Long, limit: Int, keys: List<String>, descending: Boolean) =
         client.queryPhotos(mapOf(
             "query" to mapOf(
                 "recordType" to "CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted",
-                "filterBy" to listOf(filter("direction", "STRING", "ASCENDING"), filter("startRank", "INT64", cursor)),
+                "filterBy" to listOf(
+                    filter("direction", "STRING", if (descending) "DESCENDING" else "ASCENDING"),
+                    filter("startRank", "INT64", cursor),
+                ),
             ),
             "resultsLimit" to 2 * limit,
             "desiredKeys" to keys,
             "zoneID" to PRIMARY_ZONE,
         ))
 
-    override suspend fun page(cursor: Long, limit: Int): PhotoPage {
+    override suspend fun page(cursor: Long, limit: Int): PhotoPage = loadPage(cursor, limit, newestFirst = false)
+
+    override suspend fun browsePage(cursor: Long, limit: Int): PhotoPage {
         require(cursor >= 0 && limit in 1..pageSize)
-        val result = rankedRecords(cursor, limit, PHOTO_KEYS)
+        val session = client.photoSession
+        if (session != null) {
+            matchingBrowseOrder()?.let { return loadPage(cursor, limit, newestFirst = true, descending = it) }
+            val initial = browseOrderLock.withLock {
+                if (matchingBrowseOrder() != null) return@withLock null
+                val batch = loadPage(0, pageSize, newestFirst = true, descending = true)
+                // Use capture dates to confirm the service's rank direction before paging.
+                val dates = batch.photos.mapNotNull { it.metadata.capturedAt }
+                val descending = dates.size < 2 || dates.first() >= dates.last()
+                val newest = if (descending) batch else loadPage(0, pageSize, newestFirst = true, descending = false)
+                if (client.photoSession === session) browseOrder = session to descending
+                newest
+            }
+            if (initial != null && cursor == 0L) {
+                return if (initial.photos.size <= limit) initial
+                else PhotoPage(initial.photos.take(limit), limit.toLong())
+            }
+        }
+        return loadPage(cursor, limit, newestFirst = true)
+    }
+
+    private fun matchingBrowseOrder(): Boolean? =
+        browseOrder?.takeIf { it.first === client.photoSession }?.second
+
+    private suspend fun loadPage(
+        cursor: Long, limit: Int, newestFirst: Boolean,
+        descending: Boolean = newestFirst && (matchingBrowseOrder() ?: true),
+    ): PhotoPage {
+        require(cursor >= 0 && limit in 1..pageSize)
+        val result = rankedRecords(cursor, limit, PHOTO_KEYS, descending)
         val records = records(result.json)
         val masters = records.filter { it.string("recordType") == "CPLMaster" }.associateBy { it.string("recordName") }
         val assets = records.filter { it.string("recordType") == "CPLAsset" }.take(limit)
@@ -62,11 +98,18 @@ class ApplePhotoLibrary(private val client: AppleClient) :
         return PhotoPage(photos, (cursor + assets.size).takeIf { assets.isNotEmpty() && it > cursor })
     }
 
-    override suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? {
-        val hint = dateIndex()?.hint(period)
+    override suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? = findDate(period, newestFirst = false)
+
+    override suspend fun findBrowseDate(period: PhotoDateRange): DatedPhotoPage? {
+        if (matchingBrowseOrder() == null) browsePage(0)
+        return findDate(period, newestFirst = true)
+    }
+
+    private suspend fun findDate(period: PhotoDateRange, newestFirst: Boolean): DatedPhotoPage? {
+        val hint = dateIndex()?.hint(period, newestFirst)
         if (hint != null) {
             try {
-                findDateAtHint(period, hint)?.let { return it.page }
+                findDateAtHint(period, hint, newestFirst)?.let { return it.page }
             } catch (failure: AppleFailure) {
                 if (failure.reason != FailureReason.InvalidResponse) throw failure
             } catch (_: DateIndexUnavailable) {
@@ -77,10 +120,10 @@ class ApplePhotoLibrary(private val client: AppleClient) :
             val count = photoCount()
             if (count != null && count > 0) {
                 val edgeSize = minOf(count, YEAR_EDGE_SAMPLE.toLong()).toInt()
-                val first = dateAt(0) ?: datedRanks(0, edgeSize).firstOrNull()
-                val last = dateAt(count - 1) ?: datedRanks(count - edgeSize, edgeSize).lastOrNull()
+                val first = dateAt(0, newestFirst) ?: datedRanks(0, edgeSize, newestFirst).firstOrNull()
+                val last = dateAt(count - 1, newestFirst) ?: datedRanks(count - edgeSize, edgeSize, newestFirst).lastOrNull()
                 if (first != null && last != null) {
-                    return findRankedDate(period, first, last)
+                    return findRankedDate(period, first, last, newestFirst)
                 }
             }
         } catch (failure: AppleFailure) {
@@ -88,7 +131,7 @@ class ApplePhotoLibrary(private val client: AppleClient) :
         } catch (_: DateIndexUnavailable) {
             // Fall back to the same paged listing used by the gallery.
         }
-        return scanForDate(period)
+        return scanForDate(period) { loadPage(it, pageSize, newestFirst) }
     }
 
     override suspend fun yearSpan(zone: ZoneId): PhotoYearSpan? {
@@ -134,33 +177,36 @@ class ApplePhotoLibrary(private val client: AppleClient) :
 
     private data class VerifiedDate(val page: DatedPhotoPage?)
 
-    private suspend fun findDateAtHint(period: PhotoDateRange, hint: PhotoDateIndex.RankHint): VerifiedDate? {
+    private suspend fun findDateAtHint(
+        period: PhotoDateRange, hint: PhotoDateIndex.RankHint, newestFirst: Boolean,
+    ): VerifiedDate? {
         // Check the previous rank in the same page. An edited library may have shifted the index.
         val start = (hint.firstRank - 1).coerceAtLeast(0)
-        val page = page(start)
+        val page = loadPage(start, pageSize, newestFirst)
+        fun beforePeriod(date: Instant): Boolean = if (newestFirst) date >= period.endExclusive else date < period.start
         val firstDate = page.photos.firstOrNull()?.metadata?.capturedAt
-        if (start > 0 && (firstDate == null || firstDate >= period.start)) return null
+        if (start > 0 && (firstDate == null || !beforePeriod(firstDate))) return null
         val dated = page.photos.mapIndexedNotNull { index, photo ->
             photo.metadata.capturedAt?.let { RankedDate(start + index, it) }
         }
-        if (!dated.zipWithNext().all { (left, right) -> left.date <= right.date }) return null
+        if (!dated.zipWithNext().all { (left, right) -> if (newestFirst) left.date >= right.date else left.date <= right.date }) return null
         page.photos.firstOrNull { it.metadata.capturedAt in period }?.let {
             return VerifiedDate(DatedPhotoPage(start, page, it))
         }
 
         // The requested date can lie deep inside a bucket. Refine within that bucket.
         val left = dated.lastOrNull() ?: return null
-        if (left.date >= period.endExclusive) return VerifiedDate(null)
+        if (!beforePeriod(left.date)) return VerifiedDate(null)
         if (left.rank >= hint.checkThroughRank) return null
-        val right = dateAt(hint.checkThroughRank) ?: return null
-        if (right.date < period.start) return null
-        return VerifiedDate(findRankedDate(period, left, right))
+        val right = dateAt(hint.checkThroughRank, newestFirst) ?: return null
+        if (beforePeriod(right.date)) return null
+        return VerifiedDate(findRankedDate(period, left, right, newestFirst))
     }
 
     private data class RankedDate(val rank: Long, val date: Instant)
 
-    private suspend fun datedRanks(rank: Long, limit: Int): List<RankedDate> =
-        records(rankedRecords(rank, limit, listOf("assetDate")).json)
+    private suspend fun datedRanks(rank: Long, limit: Int, newestFirst: Boolean = false): List<RankedDate> =
+        records(rankedRecords(rank, limit, listOf("assetDate"), newestFirst && (matchingBrowseOrder() ?: true)).json)
             .asSequence().filter { it.string("recordType") == "CPLAsset" }.take(limit)
             .mapIndexedNotNull { offset, asset -> captureDate(asset)?.let { RankedDate(rank + offset, it) } }.toList()
 
@@ -181,10 +227,10 @@ class ApplePhotoLibrary(private val client: AppleClient) :
         return (records(result.json).firstOrNull()?.value("itemCount") as? JsonPrimitive)?.asString?.toLongOrNull()
     }
 
-    private suspend fun dateAt(rank: Long): RankedDate? = datedRanks(rank, 1).firstOrNull()
+    private suspend fun dateAt(rank: Long, newestFirst: Boolean): RankedDate? = datedRanks(rank, 1, newestFirst).firstOrNull()
 
     private suspend fun findRankedDate(
-        period: PhotoDateRange, first: RankedDate, last: RankedDate,
+        period: PhotoDateRange, first: RankedDate, last: RankedDate, newestFirst: Boolean,
     ): DatedPhotoPage? {
         val ascending = first.date <= last.date
         var low = first.rank
@@ -195,11 +241,11 @@ class ApplePhotoLibrary(private val client: AppleClient) :
             var probe = when (mid) {
                 first.rank -> first
                 last.rank -> last
-                else -> dateAt(mid)
+                else -> dateAt(mid, newestFirst)
             }
             if (probe == null) {
                 val limit = minOf(high - mid, YEAR_EDGE_SAMPLE.toLong())
-                probe = datedRanks(mid, limit.toInt()).firstOrNull()
+                probe = datedRanks(mid, limit.toInt(), newestFirst).firstOrNull()
                 if (probe == null) {
                     if (limit < high - mid) throw DateIndexUnavailable()
                     high = mid
@@ -214,7 +260,7 @@ class ApplePhotoLibrary(private val client: AppleClient) :
             }
         }
         if (candidate == null || candidate.date !in period) return null
-        val page = page(candidate.rank)
+        val page = loadPage(candidate.rank, pageSize, newestFirst)
         val match = page.photos.firstOrNull { it.metadata.capturedAt in period } ?: throw DateIndexUnavailable()
         return DatedPhotoPage(candidate.rank, page, match)
     }

@@ -274,38 +274,29 @@ internal fun Gallery(
             val current = latestState
             val layout = gridState.layoutInfo
             val visible = layout.visibleItemsInfo
-            val visibleEnd = visible.lastOrNull()?.index ?: -1
             val prefetchDistance = (visible.size / 3).coerceIn(3, model.library.pageSize)
-            current.visiblePage.nextCursor?.takeIf {
-                current.canAutoLoad && current.busy == null && current.feedback == null && current.selected == null &&
-                    current.marked.isEmpty() && current.dateTarget == null &&
-                    layout.totalItemsCount == latestEntries.size + current.gridLeadingItems + 1 &&
-                    visibleEnd >= (layout.totalItemsCount - prefetchDistance).coerceAtLeast(0)
-            }
-        }.filterNotNull().collect(model::loadNearEnd)
-    }
-    LaunchedEffect(gridState, model) {
-        snapshotFlow {
-            val current = latestState
-            if (current.screen != Screen.Cloud || current.cachedGallery || current.search != null ||
-                current.selected != null || current.marked.isNotEmpty() ||
-                current.busy != null && current.busy != Action.Prefetch
-            ) {
-                emptyList()
+            if (visible.isEmpty() || !current.canAutoLoad || current.busy != null || current.feedback != null ||
+                current.selected != null || current.marked.isNotEmpty() || current.dateTarget != null ||
+                current.newestPending || layout.totalItemsCount != latestEntries.size + current.gridLeadingItems + 1
+            ) return@snapshotFlow null
+
+            val first = visible.first().index
+            val last = visible.last().index
+            val nearEnd = last >= (layout.totalItemsCount - prefetchDistance).coerceAtLeast(0)
+            if (current.search != null) {
+                current.visiblePage.nextCursor?.takeIf { nearEnd }?.let { false to it }
             } else {
-                gridState.layoutInfo.visibleItemsInfo.mapNotNull {
-                    (it.key as? String)?.takeIf { key -> key.startsWith(PHOTO_KEY_PREFIX) }?.removePrefix(PHOTO_KEY_PREFIX)
-                }.take(GalleryDiskCache.MAX_SNAPSHOT_PHOTOS)
+                val older = current.page.nextCursor?.takeIf { first <= current.gridLeadingItems + prefetchDistance }
+                val newer = current.pageStart.takeIf { current.hasNewerPhotos && nearEnd }
+                when {
+                    newer != null && (older == null || gridState.lastScrolledForward) -> true to newer
+                    older != null -> false to older
+                    else -> null
+                }
             }
-        }.collectLatest { visible ->
-            if (visible.isNotEmpty()) {
-                delay(225)
-                model.rememberViewport(visible)
-            }
+        }.filterNotNull().collect { (newer, cursor) ->
+            if (newer) model.loadNewer(cursor) else model.loadNearEnd(cursor)
         }
-    }
-    LaunchedEffect(gridState, state.cachedGallery) {
-        if (state.cachedGallery) gridState.requestScrollToItem(0)
     }
     val selectedKey = state.selected?.galleryKey
     LaunchedEffect(gridState, selectedKey, entries) {
@@ -392,17 +383,6 @@ internal fun Gallery(
                     }
                 }
             }
-            if (state.hasPreviousPage) {
-                item(key = "gallery-previous", span = { GridItemSpan(maxLineSpan) }) {
-                    if (state.marked.isEmpty()) {
-                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            TextButton(onClick = model::previousPage, enabled = state.busy == null) {
-                                Text(stringResource(R.string.library_previous))
-                            }
-                        }
-                    }
-                }
-            }
             items(
                 entries, key = GalleryEntry::key,
                 span = { GridItemSpan(if (it is GalleryEntry.Period) maxLineSpan else 1) },
@@ -433,7 +413,7 @@ internal fun Gallery(
                         state.busy != null -> Text(stringResource(state.busy.title))
                         state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
                         state.feedback != null -> TextButton(onClick = model::retryGallery) { Text(stringResource(R.string.retry)) }
-                        state.visiblePage.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
+                        state.search != null && state.visiblePage.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
                             Text(stringResource(R.string.load_more))
                         }
                         entries.isEmpty() && state.search?.query != null -> Text(stringResource(R.string.library_no_search_matches))

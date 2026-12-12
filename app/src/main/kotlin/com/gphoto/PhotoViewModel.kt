@@ -43,7 +43,7 @@ internal enum class Action(@StringRes val title: Int) {
     Verify(R.string.verify), Library(R.string.library), Approval(R.string.approve), Preview(R.string.preview), PlayVideo(R.string.video_play),
     Export(R.string.export), SignOut(R.string.sign_out), Trash(R.string.trash_action), Share(R.string.share_action),
     Upload(R.string.upload_title), DateJump(R.string.library_jumping), Search(R.string.library_searching),
-    PreviousPage(R.string.library), Prefetch(R.string.library_loading),
+    NewerPage(R.string.library), Prefetch(R.string.library_loading),
 }
 
 internal data class Feedback(
@@ -71,6 +71,7 @@ internal data class PhotoState(
     val page: LibraryPage = LibraryPage(),
     val pageStart: Long = 0,
     val cachedGallery: Boolean = false,
+    val newestPending: Boolean = false,
     val autoFillAllowed: Boolean = true,
     val search: LibrarySearch? = null,
     val dateRequest: PhotoDateRange? = null,
@@ -86,10 +87,9 @@ internal data class PhotoState(
 ) {
     val visiblePage get() = search?.results ?: page
     val canBrowse get() = !cachedGallery && (busy == null || busy == Action.Prefetch)
-    val hasPreviousPage get() = search == null && !cachedGallery && pageStart > 0
+    val hasNewerPhotos get() = search == null && !cachedGallery && pageStart > 0
     val canAutoLoad get() = search?.autoLoad ?: (!cachedGallery && autoFillAllowed)
-    val gridLeadingItems get() = (if (hasPreviousPage) 1 else 0) +
-        (if (feedback != null && marked.isEmpty()) 1 else 0)
+    val gridLeadingItems get() = if (feedback != null && marked.isEmpty()) 1 else 0
 }
 
 internal sealed interface IncomingPhotos {
@@ -163,7 +163,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
             if (state.value.busy == Action.Restore) operation?.cancelAndJoin()
             if (state.value.screen != Screen.Welcome || state.value.busy != null) return@launch
             demo = DemoLibrary { getApplication<Application>().resources.openRawResource(R.raw.demo_video) }
-            mutable.value = PhotoState(screen = Screen.Demo)
+            mutable.value = PhotoState(screen = Screen.Demo, newestPending = true)
             nextPage()
         }
     }
@@ -215,7 +215,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         val accountId = cloud.cacheAccountId
         val disk = accountId?.let { withContext(Dispatchers.IO) { galleryDisk.openCloud(it) } }
         cloudDisk = disk
-        mutable.value = PhotoState(screen = Screen.Cloud, busy = Action.Library)
+        mutable.value = PhotoState(screen = Screen.Cloud, busy = Action.Library, newestPending = true)
         val viewport = if (restoreViewport && disk != null) withContext(Dispatchers.IO) { disk.readSnapshot() } else null
         if (viewport == null) {
             loadPage()
@@ -226,7 +226,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         coroutineScope {
             val fresh = async(Dispatchers.IO) {
                 try {
-                    Result.success(readGalleryPage(viewport.startRank))
+                    Result.success(cloud.browsePage(0))
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -237,26 +237,11 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
                 coroutineScope { row.forEach { photo -> launch { previews.warmThumbnail(cloud, photo) } } }
             }
             mutable.value = state.value.copy(
-                page = LibraryPage(viewport.photos, viewport.startRank), pageStart = viewport.startRank,
+                page = LibraryPage(viewport.photos), pageStart = 0,
                 cachedGallery = true, dateTarget = null,
             )
             replaceCachedGallery(fresh.await().getOrThrow())
         }
-    }
-
-    suspend fun rememberViewport(visibleIds: List<String>) {
-        val current = state.value
-        val disk = cloudDisk ?: return
-        if (current.screen != Screen.Cloud || current.cachedGallery || current.search != null ||
-            current.selected != null || current.marked.isNotEmpty() || visibleIds.isEmpty()
-            || current.busy !in listOf(null, Action.Prefetch)
-        ) return
-        val start = current.page.photos.indexOfFirst { it.id == visibleIds.first() }
-        if (start < 0) return
-        val ids = visibleIds.toHashSet()
-        val photos = current.page.photos.asSequence().drop(start).filter { it.id in ids }
-            .take(ids.size).toList()
-        withContext(Dispatchers.IO) { disk.writeSnapshot(GallerySnapshot(current.pageStart + start, photos)) }
     }
 
     private suspend fun discardCloudCache() {
@@ -285,16 +270,21 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
-    fun previousPage() = work(Action.PreviousPage) {
+    fun loadNewer(startRank: Long) {
         val current = state.value
-        if (!current.hasPreviousPage) return@work
+        if (current.pageStart == startRank && current.hasNewerPhotos && current.busy == null) loadNewerPage()
+    }
+
+    private fun loadNewerPage() = work(Action.NewerPage) {
+        val current = state.value
+        if (!current.hasNewerPhotos) return@work
         val source = library
         val start = (current.pageStart - source.pageSize).coerceAtLeast(0)
         val preceding = withContext(Dispatchers.IO) {
             buildList {
                 var cursor = start
                 while (cursor < current.pageStart) {
-                    val page = source.page(cursor, (current.pageStart - cursor).toInt())
+                    val page = source.browsePage(cursor, (current.pageStart - cursor).toInt())
                     addAll(page.photos)
                     if (page.photos.isEmpty()) break
                     cursor = page.nextCursor?.takeIf { it > cursor } ?: break
@@ -312,15 +302,19 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     private suspend fun loadDate(period: PhotoDateRange) {
         mutable.value = state.value.copy(dateRequest = period, dateTarget = null, dateNotFound = false)
         val source = library
-        val result = withContext(Dispatchers.IO) { source.findDate(period) }
+        val result = withContext(Dispatchers.IO) { source.findBrowseDate(period) }
         mutable.value = if (result == null) {
             state.value.copy(dateRequest = null, dateNotFound = true)
         } else {
             state.value.copy(
                 page = LibraryPage().append(result.page), pageStart = result.startCursor,
-                autoFillAllowed = true, dateRequest = null, dateTarget = result.firstMatch.id,
+                autoFillAllowed = true, newestPending = false, dateRequest = null, dateTarget = result.firstMatch.id,
             )
         }
+    }
+
+    fun consumeNewestTarget() {
+        mutable.value = state.value.copy(newestPending = false)
     }
 
     fun consumeDateTarget() {
@@ -335,7 +329,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         val current = state.value
         val dateRequest = current.dateRequest
         when (current.feedback?.action) {
-            Action.PreviousPage -> previousPage()
+            Action.NewerPage -> loadNewerPage()
             Action.DateJump -> if (dateRequest != null) jumpTo(dateRequest) else nextPage()
             else -> nextPage()
         }
@@ -375,7 +369,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
             val previous = state.value.search ?: return
             val cursor = previous.results.nextCursor ?: return
             val page = withContext(Dispatchers.IO) {
-                val batch = source.page(cursor)
+                val batch = source.browsePage(cursor)
                 PhotoPage(batch.photos.filter(query::matches), batch.nextCursor?.takeIf { it > cursor })
             }
             val results = previous.results.append(page)
@@ -386,43 +380,41 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
 
     private suspend fun loadPage() {
         if (state.value.cachedGallery) {
-            val rank = state.value.pageStart
-            replaceCachedGallery(withContext(Dispatchers.IO) { readGalleryPage(rank) })
+            replaceCachedGallery(withContext(Dispatchers.IO) { cloud.browsePage(0) })
             return
         }
         val previous = state.value.page
         val cursor = previous.nextCursor ?: return
         val source = library
         val next = withContext(Dispatchers.IO) {
-            val page = source.page(cursor)
+            val page = source.browsePage(cursor)
             previous.append(page.copy(nextCursor = page.nextCursor?.takeIf { it > cursor }))
         }
         mutable.value = state.value.copy(
             page = next,
             autoFillAllowed = next.photos.size > previous.photos.size,
         )
+        if (source === cloud && cursor == 0L) cacheNewest(next.photos)
     }
 
-    private suspend fun readGalleryPage(rank: Long): Pair<Long, PhotoPage> {
-        val page = cloud.page(rank)
-        return if (rank > 0 && page.photos.isEmpty()) 0L to cloud.page(0) else rank to page
-    }
-
-    private fun replaceCachedGallery(fresh: Pair<Long, PhotoPage>) {
-        val (rank, page) = fresh
-        val current = state.value
-        val firstVisible = current.page.photos.firstOrNull()?.id
-        mutable.value = current.copy(
-            page = LibraryPage().append(page), pageStart = rank, cachedGallery = false, autoFillAllowed = true,
-            dateTarget = firstVisible?.takeIf { id -> page.photos.any { it.id == id } },
+    private suspend fun replaceCachedGallery(page: PhotoPage) {
+        mutable.value = state.value.copy(
+            page = LibraryPage().append(page), pageStart = 0, cachedGallery = false, autoFillAllowed = true,
+            newestPending = true, dateTarget = null,
         )
+        cacheNewest(page.photos)
+    }
+
+    private suspend fun cacheNewest(photos: List<Photo>) {
+        val disk = cloudDisk ?: return
+        withContext(Dispatchers.IO) { disk.writeSnapshot(GallerySnapshot(0, photos)) }
     }
 
     fun refresh() = work(Action.Library) {
         if (state.value.screen == Screen.Cloud) cloud.invalidateDateIndex()
         mutable.value = state.value.copy(
             page = LibraryPage(), pageStart = 0L, cachedGallery = false, selected = null, marked = emptySet(),
-            dateRequest = null,
+            dateRequest = null, dateTarget = null, newestPending = true,
         )
         loadPage()
     }

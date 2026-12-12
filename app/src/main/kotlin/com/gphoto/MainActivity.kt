@@ -120,8 +120,10 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val zone = ZoneId.systemDefault()
     val rawPhotos = state.visiblePage.photos
     val showScreenshots = !hideScreenshots || state.search?.query?.media == MediaFilter.Screenshots
-    val photos = remember(rawPhotos, showScreenshots) {
-        if (showScreenshots) rawPhotos else rawPhotos.filterNot { it.metadata.isScreenshot }
+    val browsing = state.search == null
+    val photos = remember(rawPhotos, showScreenshots, browsing) {
+        val filtered = if (showScreenshots) rawPhotos else rawPhotos.filterNot { it.metadata.isScreenshot }
+        if (browsing) filtered.asReversed() else filtered
     }
     val entries = remember(photos, zoom, locale, zone) { galleryEntries(photos, zoom, locale, zone) }
 
@@ -137,9 +139,15 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     fun changeZoom(target: GalleryZoom, focus: Offset = Offset.Unspecified, destination: Offset = focus) {
         if (target == gridZoom || state.search != null) return
         openedYear = false
-        val anchor = gridState.layoutInfo.visibleItemsInfo.galleryAnchor(focus)
-        if (focus == Offset.Unspecified && !gridState.canScrollBackward) {
-            gridState.requestScrollToItem(0)
+        val visible = gridState.layoutInfo.visibleItemsInfo
+        val anchor = visible.galleryAnchor(focus)
+        val newest = visible.firstOrNull { it.key == photos.lastOrNull()?.galleryKey }
+        val focusedNewestRow = newest != null && focus != Offset.Unspecified &&
+            focus.y >= newest.offset.y && focus.y < newest.offset.y + newest.size.height
+        val switchingAtNewest = focus == Offset.Unspecified && !gridState.canScrollForward
+        if (state.pageStart == 0L && (switchingAtNewest || focusedNewestRow)) {
+            val targetEntries = galleryEntries(photos, target, locale, zone)
+            libraryGridState.requestScrollToItem(targetEntries.size + state.gridLeadingItems)
         } else {
             if (anchor != null) {
                 val index = galleryEntries(photos, target, locale, zone).indexOfFirst { it.key == anchor.key }
@@ -165,6 +173,12 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     fun openPeriod(photoId: String) {
         openedYear = zoom == GalleryZoom.Years
         anchorPhoto(photoId, if (openedYear) GalleryZoom.Months else GalleryZoom.Standard)
+    }
+    LaunchedEffect(state.newestPending, state.cachedGallery, state.busy, state.page.nextCursor, entries.size, browsing) {
+        if (browsing && state.newestPending && (state.cachedGallery || state.busy == null && state.page.nextCursor != 0L)) {
+            libraryGridState.requestScrollToItem(entries.size + state.gridLeadingItems)
+            if (!state.cachedGallery) model.consumeNewestTarget()
+        }
     }
     LaunchedEffect(state.dateTarget, state.busy) {
         if (state.busy != null) return@LaunchedEffect

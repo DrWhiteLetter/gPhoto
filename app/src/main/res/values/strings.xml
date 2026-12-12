@@ -79,7 +79,6 @@
     <string name="library_jumping">Finding date…</string>
     <string name="library_loading">Loading items…</string>
     <string name="library_no_date_matches">No photos or videos in this period.</string>
-    <string name="library_previous">Load earlier items</string>
     <string name="library_search">Search</string>
     <string name="library_close_search">Close search</string>
     <string name="library_search_label">Filename or date</string>

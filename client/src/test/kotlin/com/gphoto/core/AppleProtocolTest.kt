@@ -23,6 +23,67 @@ import okio.Buffer
 
 class AppleProtocolTest {
     @Test
+    fun `browse verifies the newest edge against capture dates and keeps the corrected rank order`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val dates = mapOf(
+                "older" to Instant.parse("2025-03-01T00:00:00Z").toEpochMilli(),
+                "recent" to Instant.parse("2026-12-01T00:00:00Z").toEpochMilli(),
+            )
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(server.records("older", "recent", dates = dates))
+            server.enqueue(server.records("recent", "older", dates = dates))
+            server.enqueue(server.records("older", dates = dates))
+
+            val newest = library.browsePage(0, 1)
+            assertEquals("recent", newest.photos.single().id)
+            assertEquals("older", library.browsePage(assertNotNull(newest.nextCursor), 1).photos.single().id)
+
+            server.recorded()
+            val directions = List(3) {
+                val query = JsonParser.parseString(server.recorded().body.readUtf8()).asJsonObject
+                val direction = query["query"].asJsonObject["filterBy"].asJsonArray[0].asJsonObject
+                direction["fieldValue"].asJsonObject["value"].asString
+            }
+            assertEquals(listOf("DESCENDING", "ASCENDING", "ASCENDING"), directions)
+        }
+    }
+
+    @Test
+    fun `browse starts at the newest rank and uses the same order for older pages and date jumps`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val older = Instant.parse("2025-03-01T00:00:00Z")
+            val recent = Instant.parse("2026-12-01T00:00:00Z")
+            val dates = mapOf("recent" to recent.toEpochMilli(), "older" to older.toEpochMilli())
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(server.records("recent", dates = dates))
+            server.enqueue(server.records("older", dates = dates))
+            server.enqueue(distribution(dateDistribution(86_400_000, listOf(older to 1L, recent to 1L))))
+            server.enqueue(server.records("recent", "older", dates = dates))
+
+            val newest = library.browsePage(0, 1)
+            assertEquals("recent", newest.photos.single().id)
+            assertEquals("older", library.browsePage(assertNotNull(newest.nextCursor), 1).photos.single().id)
+            val jump = assertNotNull(library.findBrowseDate(PhotoDateRange(older, older.plus(31, ChronoUnit.DAYS))))
+            assertEquals("older", jump.firstMatch.id)
+            assertEquals(0L, jump.startCursor)
+
+            server.recorded()
+            fun assertBrowseQuery(rank: Long) {
+                val query = JsonParser.parseString(server.recorded().body.readUtf8()).asJsonObject
+                val filters = query["query"].asJsonObject["filterBy"].asJsonArray
+                assertEquals("DESCENDING", filters[0].asJsonObject["fieldValue"].asJsonObject["value"].asString)
+                assertEquals(rank, filters[1].asJsonObject["fieldValue"].asJsonObject["value"].asLong)
+            }
+            assertBrowseQuery(0)
+            assertBrowseQuery(1)
+            assertTrue(server.recorded().requestUrl?.encodedPath.orEmpty().endsWith("/records/lookup"))
+            assertBrowseQuery(0)
+        }
+    }
+
+    @Test
     fun `thumbnail requests the tile dimensions and falls back to the existing rendition`() = runBlocking {
         MockWebServer().use { server ->
             val library = server.restoredLibrary()
