@@ -16,7 +16,7 @@ Der erste Build erzeugt einen lokalen Debug-Schlüssel in `.local/`. Die App-ID 
 
 Wähle **Demo öffnen**, tippe im Raster auf ein Foto und dann auf das **Download-Symbol**, um das Original zu speichern. Wähle im Android-Dateidialog einen Ordner, etwa einen Unterordner in **Dokumente**.
 
-Die Mediathek lädt beim Scrollen automatisch weitere Objekte. Über **Jahre**, **Monate** und **Alle** wechselst du die Rasteransicht. Mit dem Kalendersymbol springst du zum Aufnahmedatum eines Jahres oder Monats. Dazu sucht gPhoto im iCloud-Datumsindex. Bei fehlendem Index durchsucht die App die Metadaten seitenweise.
+Die Mediathek lädt in **Alle** und **Monate** beim Scrollen automatisch weitere Objekte. **Jahre** öffnet eine kompakte Navigation auf Basis der ältesten und neuesten Aufnahmen. Tippe auf ein Jahr, um dessen Monatsansicht zu öffnen. Über das Kalendersymbol kannst du auch direkt zu einem bestimmten Monat springen. Für den Datumssprung nutzt gPhoto den iCloud-Index. Bei fehlendem Index durchsucht die App die Metadaten seitenweise.
 
 Im Menü der Mediathek kannst du größere Miniaturen wählen, das **Original-Seitenverhältnis** für das Raster einschalten und erkannte Bildschirmfotos ausblenden. Die Darstellungsoptionen werden auf dem Gerät gespeichert. Übersicht, Bildansicht und Fotoinfo folgen dem hellen oder dunklen Systemdesign.
 

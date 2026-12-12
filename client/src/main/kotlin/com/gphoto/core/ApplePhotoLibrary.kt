@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.File
 import java.io.OutputStream
 import java.time.Instant
+import java.time.ZoneId
 import java.util.Base64
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -54,10 +55,11 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         try {
             val count = photoCount()
             if (count != null && count > 0) {
-                val first = dateAt(0)
-                val last = dateAt(count - 1)
+                val edgeSize = minOf(count, YEAR_EDGE_SAMPLE.toLong()).toInt()
+                val first = dateAt(0) ?: datedRanks(0, edgeSize).firstOrNull()
+                val last = dateAt(count - 1) ?: datedRanks(count - edgeSize, edgeSize).lastOrNull()
                 if (first != null && last != null) {
-                    return findRankedDate(period, count, first, last)
+                    return findRankedDate(period, first, last)
                 }
             }
         } catch (failure: AppleFailure) {
@@ -67,6 +69,28 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         }
         return scanForDate(period)
     }
+
+    override suspend fun yearSpan(zone: ZoneId): PhotoYearSpan? {
+        try {
+            val count = photoCount()?.takeIf { it > 0 } ?: return null
+            val span = minOf(count, YEAR_EDGE_SAMPLE.toLong()).toInt()
+            val first = datedRanks(0, span)
+            val last = if (count <= span) first else datedRanks(count - span, span)
+            val firstYear = first.firstOrNull()?.date?.atZone(zone)?.year?.takeIf { it in 1..9999 } ?: return null
+            val lastYear = last.lastOrNull()?.date?.atZone(zone)?.year?.takeIf { it in 1..9999 } ?: return null
+            return PhotoYearSpan(firstYear, lastYear)
+        } catch (failure: AppleFailure) {
+            if (failure.reason != FailureReason.InvalidResponse) throw failure
+            return null
+        }
+    }
+
+    private data class RankedDate(val rank: Long, val date: Instant)
+
+    private suspend fun datedRanks(rank: Long, limit: Int): List<RankedDate> =
+        records(rankedRecords(rank, limit, listOf("assetDate")).json)
+            .asSequence().filter { it.string("recordType") == "CPLAsset" }.take(limit)
+            .mapIndexedNotNull { offset, asset -> captureDate(asset)?.let { RankedDate(rank + offset, it) } }.toList()
 
     private suspend fun photoCount(): Long? {
         val result = client.queryPhotos(mapOf(
@@ -85,35 +109,42 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         return (records(result.json).firstOrNull()?.value("itemCount") as? JsonPrimitive)?.asString?.toLongOrNull()
     }
 
-    private suspend fun dateAt(rank: Long): Instant? =
-        records(rankedRecords(rank, 1, listOf("assetDate")).json)
-            .firstOrNull { it.string("recordType") == "CPLAsset" }?.let(::captureDate)
+    private suspend fun dateAt(rank: Long): RankedDate? = datedRanks(rank, 1).firstOrNull()
 
     private suspend fun findRankedDate(
-        period: PhotoDateRange, count: Long, first: Instant, last: Instant,
+        period: PhotoDateRange, first: RankedDate, last: RankedDate,
     ): DatedPhotoPage? {
-        val ascending = first <= last
-        var low = 0L
-        var high = count
-        var candidate: Instant? = null
+        val ascending = first.date <= last.date
+        var low = first.rank
+        var high = last.rank + 1
+        var candidate: RankedDate? = null
         while (low < high) {
             val mid = low + (high - low) / 2
-            val date = when (mid) {
-                0L -> first
-                count - 1 -> last
-                else -> dateAt(mid) ?: throw DateIndexUnavailable()
+            var probe = when (mid) {
+                first.rank -> first
+                last.rank -> last
+                else -> dateAt(mid)
             }
-            if (if (ascending) date < period.start else date >= period.endExclusive) {
-                low = mid + 1
+            if (probe == null) {
+                val limit = minOf(high - mid, YEAR_EDGE_SAMPLE.toLong())
+                probe = datedRanks(mid, limit.toInt()).firstOrNull()
+                if (probe == null) {
+                    if (limit < high - mid) throw DateIndexUnavailable()
+                    high = mid
+                    continue
+                }
+            }
+            if (if (ascending) probe.date < period.start else probe.date >= period.endExclusive) {
+                low = probe.rank + 1
             } else {
                 high = mid
-                candidate = date
+                candidate = probe
             }
         }
-        if (candidate !in period) return null
-        val page = page(low)
+        if (candidate == null || candidate.date !in period) return null
+        val page = page(candidate.rank)
         val match = page.photos.firstOrNull { it.metadata.capturedAt in period } ?: throw DateIndexUnavailable()
-        return DatedPhotoPage(low, page, match)
+        return DatedPhotoPage(candidate.rank, page, match)
     }
 
     private fun records(body: JsonObject): List<JsonObject> {
@@ -363,6 +394,7 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
     private class DateIndexUnavailable : Exception()
 
     private companion object {
+        const val YEAR_EDGE_SAMPLE = 8
         const val SCREENSHOT_SUBTYPE = 3
         val PHOTO_KEYS = listOf(
             "masterRef", "recordChangeTag", "filenameEnc", "itemType", "isDeleted", "resOriginalRes",

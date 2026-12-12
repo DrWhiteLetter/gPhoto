@@ -9,6 +9,7 @@ import android.graphics.Shader
 import com.gphoto.core.Photo
 import com.gphoto.core.DatedPhotoPage
 import com.gphoto.core.PhotoDateRange
+import com.gphoto.core.PhotoYearSpan
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoPage
 import com.gphoto.core.PhotoTrash
@@ -20,6 +21,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
+import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +58,11 @@ internal class DemoLibrary(private val openVideo: (() -> InputStream)? = null) :
         val index = photos.indexOfFirst { it.metadata.capturedAt in period }
         if (index < 0) return null
         return DatedPhotoPage(index.toLong(), page(index.toLong()), photos[index])
+    }
+
+    override suspend fun yearSpan(zone: ZoneId): PhotoYearSpan? {
+        val years = photos.mapNotNull { it.metadata.capturedAt?.atZone(zone)?.year }
+        return if (years.isEmpty()) null else PhotoYearSpan(years.first(), years.last())
     }
 
     override fun canMoveToTrash(photo: Photo) = photos.any { it.id == photo.id }

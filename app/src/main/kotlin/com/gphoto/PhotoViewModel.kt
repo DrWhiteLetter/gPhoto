@@ -21,11 +21,13 @@ import com.gphoto.core.PhotoExporter
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoPage
 import com.gphoto.core.PhotoTrash
+import com.gphoto.core.PhotoYearSpan
 import com.gphoto.core.SessionState
 import com.gphoto.core.TwoFactorChallenge
 import com.gphoto.core.UploadReceipt
 import java.io.File
 import java.io.IOException
+import java.time.ZoneId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,6 +74,7 @@ internal data class PhotoState(
     val pageStart: Long = 0,
     val cachedGallery: Boolean = false,
     val autoFillAllowed: Boolean = true,
+    val years: YearOverview = YearOverview(),
     val search: LibrarySearch? = null,
     val dateRequest: PhotoDateRange? = null,
     val dateTarget: String? = null,
@@ -91,6 +94,12 @@ internal data class PhotoState(
     val gridLeadingItems get() = (if (hasPreviousPage) 1 else 0) +
         (if (feedback != null && marked.isEmpty()) 1 else 0)
 }
+
+internal data class YearOverview(
+    val span: PhotoYearSpan? = null,
+    val loaded: Boolean = false,
+    val feedback: Feedback? = null,
+)
 
 internal sealed interface IncomingPhotos {
     data class Review(val uris: List<Uri>) : IncomingPhotos
@@ -285,6 +294,28 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    suspend fun loadYearOverview(zone: ZoneId) {
+        val initial = state.value
+        if (initial.years.loaded) return
+        if (initial.busy == Action.Prefetch) operation?.cancelAndJoin()
+        val source = library
+        val overview = try {
+            YearOverview(withContext(Dispatchers.IO) { source.yearSpan(zone) }, loaded = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            YearOverview(loaded = true, feedback = Feedback(Action.Library, failure))
+        }
+        val current = state.value
+        if (current.screen == initial.screen && library === source && current.years === initial.years) {
+            mutable.value = current.copy(years = overview)
+        }
+    }
+
+    fun resetYearOverview() {
+        mutable.value = state.value.copy(years = YearOverview())
+    }
+
     fun previousPage() = work(Action.PreviousPage) {
         val current = state.value
         if (!current.hasPreviousPage) return@work
@@ -420,7 +451,8 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
 
     fun refresh() = work(Action.Library) {
         mutable.value = state.value.copy(
-            page = LibraryPage(), pageStart = 0L, cachedGallery = false, selected = null, marked = emptySet(), dateRequest = null,
+            page = LibraryPage(), pageStart = 0L, cachedGallery = false, selected = null, marked = emptySet(),
+            dateRequest = null, years = YearOverview(),
         )
         loadPage()
     }

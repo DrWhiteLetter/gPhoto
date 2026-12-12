@@ -90,20 +90,37 @@ class PhotoPinchTest {
             assertGridZoomFollowsFingers(initialTile, width)
             step(out = true)
             awaitMonthLabel()
-            val months = firstPhoto { it < standard }.width()
+            firstPhoto { it < standard }
 
             step(out = true)
-            awaitNode { it.text?.toString() == "2026" }
-            awaitNode { it.text?.toString() == "2025" }
-            firstPhoto { it < months }
+            val year = awaitLabel("2026")
+            awaitLabel("2025")
+            assertFalse(visibleNodes().any { it.contentDescription?.toString()?.endsWith(".jpg") == true })
 
-            step(out = false)
+            pinch(year, year.width() * 0.1f, year.width() * 0.29f)
             awaitMonthLabel()
             step(out = false)
             firstPhoto { it == standard }
             step(out = false)
             tap(firstPhoto { it > standard })
             awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
+        }
+    }
+
+    @Test
+    fun tappingYearOpensItsMonthsWithoutComposingPhotoTilesInTheYearsView() {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            awaitLabel("gPhoto-01.jpg")
+            tap(awaitLabel("Years", "Jahre"))
+            val earlierYear = awaitLabel("2025")
+            assertFalse(visibleNodes().any { it.contentDescription?.toString()?.endsWith(".jpg") == true })
+            assertFalse(visibleNodes().any { it.text?.toString() in setOf("Load more", "Mehr laden") })
+            tap(earlierYear)
+            awaitNode { node -> node.text?.toString()?.let { "2025" in it && it.any(Char::isLetter) } == true }
+            awaitLabel("gPhoto-11.jpg")
         }
     }
 

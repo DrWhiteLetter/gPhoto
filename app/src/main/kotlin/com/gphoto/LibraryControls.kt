@@ -28,7 +28,9 @@ import java.time.format.TextStyle
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun LibraryNavigation(zoom: GalleryZoom, enabled: Boolean, onZoom: (GalleryZoom) -> Unit, onJump: () -> Unit) {
+internal fun LibraryNavigation(
+    zoom: GalleryZoom, enabled: Boolean, canJump: Boolean, onZoom: (GalleryZoom) -> Unit, onJump: () -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -50,7 +52,7 @@ internal fun LibraryNavigation(zoom: GalleryZoom, enabled: Boolean, onZoom: (Gal
                 )
             }
         }
-        IconButton(onClick = onJump, enabled = enabled) {
+        IconButton(onClick = onJump, enabled = canJump) {
             Icon(Icons.Filled.DateRange, stringResource(R.string.library_jump))
         }
     }

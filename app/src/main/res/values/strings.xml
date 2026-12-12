@@ -69,6 +69,7 @@
     <string name="library_standard_tiles">Standard grid</string>
     <string name="library_month_grid">Month overview</string>
     <string name="library_year_grid">Year overview</string>
+    <string name="library_no_years">No dated items yet. Use the calendar to jump to a year.</string>
     <string name="library_all">All</string>
     <string name="library_years">Years</string>
     <string name="library_months">Months</string>

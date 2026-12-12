@@ -7,6 +7,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.time.Instant
+import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
@@ -20,6 +21,34 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 
 class AppleProtocolTest {
+    @Test
+    fun `year navigation uses three metadata requests even for a large library`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(json("""{"records":[{"fields":{"itemCount":{"value":80000}}}]}"""))
+            fun asset(date: Long) = """{"recordType":"CPLAsset","fields":{"assetDate":{"value":$date}}}"""
+            val newest = Instant.parse("2026-03-01T10:00:00Z").toEpochMilli()
+            val oldest = Instant.parse("1999-02-01T10:00:00Z").toEpochMilli()
+            server.enqueue(json("""{"records":[${asset(0)},${asset(newest)}]}"""))
+            server.enqueue(json("""{"records":[${asset(oldest)},${asset(0)}]}"""))
+
+            val span = assertNotNull(library.yearSpan(ZoneOffset.UTC))
+            assertEquals((2026 downTo 1999).toList(), span.years.toList())
+            server.recorded()
+            val count = JsonParser.parseString(server.recorded().body.readUtf8()).asJsonObject
+            assertEquals("HyperionIndexCountLookup", count["query"].asJsonObject["recordType"].asString)
+            for (rank in listOf(0L, 79_992L)) {
+                val body = JsonParser.parseString(server.recorded().body.readUtf8()).asJsonObject
+                assertEquals(listOf("assetDate"), body["desiredKeys"].asJsonArray.map { it.asString })
+                assertEquals(16, body["resultsLimit"].asInt)
+                assertEquals(rank, body["query"].asJsonObject["filterBy"].asJsonArray[1]
+                    .asJsonObject["fieldValue"].asJsonObject["value"].asLong)
+            }
+            assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+        }
+    }
+
     @Test
     fun `photo pages only persist the session when cookies change`() = runBlocking {
         MockWebServer().use { server ->
@@ -51,7 +80,7 @@ class AppleProtocolTest {
         val targetDay = 3_823L
         val target = base.plus(targetDay, ChronoUnit.DAYS)
         val range = PhotoDateRange(target, target.plus(1, ChronoUnit.DAYS))
-        for (ascending in listOf(true, false)) {
+        for ((ascending, sparse) in listOf(true to false, false to false, true to true, false to true)) {
             MockWebServer().use { server ->
                 val library = server.restoredLibrary()
                 val expectedRank = if (ascending) targetDay else count - 1 - targetDay
@@ -67,13 +96,20 @@ class AppleProtocolTest {
                             return json("""{"records":[{"fields":{"itemCount":{"value":$count}}}]}""")
                         }
                         val rank = query["filterBy"].asJsonArray[1].asJsonObject["fieldValue"].asJsonObject["value"].asLong
-                        val day = if (ascending) rank else count - 1 - rank
-                        val date = base.plus(day, ChronoUnit.DAYS).toEpochMilli()
-                        if (body["resultsLimit"].asInt == 2) {
-                            return json("""{"records":[{"recordType":"CPLAsset","fields":{"assetDate":{"value":$date}}}]}""")
+                        fun dateAt(index: Long): Long {
+                            if (sparse && index in setOf(0L, count - 1L, 2_048L)) return 0
+                            val day = if (ascending) index else count - 1 - index
+                            return base.plus(day, ChronoUnit.DAYS).toEpochMilli()
+                        }
+                        if (body["desiredKeys"].asJsonArray.size() == 1) {
+                            val end = minOf(count.toLong(), rank + body["resultsLimit"].asInt / 2)
+                            val records = (rank until end).joinToString(",") { index ->
+                                """{"recordType":"CPLAsset","fields":{"assetDate":{"value":${dateAt(index)}}}}"""
+                            }
+                            return json("""{"records":[$records]}""")
                         }
                         fullPages += rank
-                        return server.records("target", date = date, screenshot = "target")
+                        return server.records("target", date = dateAt(rank), screenshot = "target")
                     }
                 }
 
@@ -83,7 +119,7 @@ class AppleProtocolTest {
                 assertEquals(target, result.firstMatch.metadata.capturedAt)
                 assertTrue(result.firstMatch.metadata.isScreenshot)
                 assertEquals(listOf(expectedRank), fullPages.toList())
-                assertTrue(server.requestCount < 22, "Expected logarithmic rank probes")
+                assertTrue(server.requestCount < 25, "Expected logarithmic rank probes")
             }
         }
     }

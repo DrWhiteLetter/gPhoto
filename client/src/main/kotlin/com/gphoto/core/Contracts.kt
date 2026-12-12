@@ -4,6 +4,7 @@ import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.time.Instant
+import java.time.ZoneId
 
 interface SessionStore {
     fun load(): String?
@@ -27,8 +28,14 @@ interface PhotoLibrary {
     val pageSize: Int
     suspend fun page(cursor: Long, limit: Int = pageSize): PhotoPage
     suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? = scanForDate(period)
+    suspend fun yearSpan(zone: ZoneId): PhotoYearSpan? = null
     suspend fun preview(photo: Photo, size: PreviewSize): ByteArray?
     suspend fun download(photo: Photo, destination: OutputStream)
+}
+
+data class PhotoYearSpan(val firstYear: Int, val lastYear: Int) {
+    val years: IntProgression get() =
+        if (firstYear <= lastYear) firstYear..lastYear else firstYear downTo lastYear
 }
 
 data class PhotoDateRange(val start: Instant, val endExclusive: Instant) {
