@@ -6,15 +6,81 @@ import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import kotlin.test.*
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 
 class AppleProtocolTest {
+    @Test
+    fun `date jump requests only the matching full page in either index order`() = runBlocking {
+        val base = Instant.parse("2000-01-01T00:00:00Z")
+        val count = 4_096
+        val targetDay = 3_823L
+        val target = base.plus(targetDay, ChronoUnit.DAYS)
+        val range = PhotoDateRange(target, target.plus(1, ChronoUnit.DAYS))
+        for (ascending in listOf(true, false)) {
+            MockWebServer().use { server ->
+                val library = server.restoredLibrary()
+                val expectedRank = if (ascending) targetDay else count - 1 - targetDay
+                val fullPages = ConcurrentLinkedQueue<Long>()
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        if (request.path.orEmpty().startsWith("/setup/requestWebAccessState")) {
+                            return json("""{"isICDRSDisabled":false}""")
+                        }
+                        val body = JsonParser.parseString(request.body.readUtf8()).asJsonObject
+                        val query = body["query"].asJsonObject
+                        if (query["recordType"].asString == "HyperionIndexCountLookup") {
+                            return json("""{"records":[{"fields":{"itemCount":{"value":$count}}}]}""")
+                        }
+                        val rank = query["filterBy"].asJsonArray[1].asJsonObject["fieldValue"].asJsonObject["value"].asLong
+                        val day = if (ascending) rank else count - 1 - rank
+                        val date = base.plus(day, ChronoUnit.DAYS).toEpochMilli()
+                        if (body["resultsLimit"].asInt == 2) {
+                            return json("""{"records":[{"recordType":"CPLAsset","fields":{"assetDate":{"value":$date}}}]}""")
+                        }
+                        fullPages += rank
+                        return server.records("target", date = date, screenshot = "target")
+                    }
+                }
+
+                val result = assertNotNull(library.findDate(range))
+                assertEquals(expectedRank, result.startCursor)
+                assertEquals("target", result.firstMatch.id)
+                assertEquals(target, result.firstMatch.metadata.capturedAt)
+                assertTrue(result.firstMatch.metadata.isScreenshot)
+                assertEquals(listOf(expectedRank), fullPages.toList())
+                assertTrue(server.requestCount < 22, "Expected logarithmic rank probes")
+            }
+        }
+    }
+
+    @Test
+    fun `date jump falls back to paging when the count query is unsupported`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val target = Instant.ofEpochMilli(1_700_000_000_000)
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(json("""{"serverErrorCode":"BAD_REQUEST"}"""))
+            server.enqueue(server.records("earlier", date = target.minusSeconds(1).toEpochMilli()))
+            server.enqueue(server.records("target"))
+
+            val result = assertNotNull(library.findDate(PhotoDateRange(target, target.plusSeconds(1))))
+            assertEquals(1L, result.startCursor)
+            assertEquals("target", result.firstMatch.id)
+            assertFalse(result.firstMatch.metadata.isScreenshot)
+        }
+    }
+
     @Test
     fun `SMS sign in persists cookies and restarts then signs out`() = runBlocking {
         MockWebServer().use { server ->
@@ -643,10 +709,12 @@ class AppleProtocolTest {
 
     private fun MockWebServer.records(vararg ids: String, video: String? = null, bytes: Int = 8, revision: Boolean = true,
         mediaSuffix: String = "", includeVideoRenditions: Boolean = false,
+        date: Long = 1_700_000_000_000, screenshot: String? = null,
     ): MockResponse {
         val entries = ids.joinToString(",") { id ->
             val type = if (id == video) "public.mpeg-4" else "public.jpeg"
             val changeTag = if (revision) """"recordChangeTag":"asset-$id-revision",""" else ""
+            val subtype = if (id == screenshot) ""","assetSubtypeV2":{"value":3}""" else ""
             val previewFields = if (includeVideoRenditions) """
                 "resVidSmallRes":{"value":{"downloadURL":"${url("/$id/video-small")}"}},
                 "resVidMedRes":{"value":{"downloadURL":"${url("/$id/video-medium")}","size":6}},
@@ -655,7 +723,7 @@ class AppleProtocolTest {
                 "resJPEGMedRes":{"value":{"downloadURL":"${url("/$id$mediaSuffix/detail")}"}},
             """.trimIndent()
             """
-            {"recordType":"CPLAsset","recordName":"$id",${changeTag}"fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":1700000000000}}},
+            {"recordType":"CPLAsset","recordName":"$id",${changeTag}"fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":$date}$subtype}},
             {"recordType":"CPLMaster","recordName":"m-$id","fields":{
                 "filenameEnc":{"value":"c2FtcGxlLmpwZw=="},"resOriginalFileType":{"value":"$type"},
                 "resOriginalWidth":{"value":4032},"resOriginalHeight":{"value":3024},

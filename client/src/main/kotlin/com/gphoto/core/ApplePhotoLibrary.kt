@@ -13,22 +13,110 @@ import kotlinx.coroutines.sync.withLock
 import okhttp3.ResponseBody
 
 class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess, PhotoTrash, VideoLibrary, PhotoUpload {
+    override val pageSize = 30
+    val cacheAccountId get() = client.photoAccountId
+
+    suspend fun checkPhotoAccess() = client.checkPhotoAccess()
+
     override suspend fun uploadJpeg(file: File, filename: String) = client.uploadJpeg(file, filename)
 
     override suspend fun requestPhotoAccess() = client.requestPhotoAccess()
 
-    override suspend fun page(cursor: Long): PhotoPage {
-        require(cursor >= 0)
-        val result = client.queryPhotos(mapOf(
+    private suspend fun rankedRecords(cursor: Long, limit: Int, keys: List<String>) =
+        client.queryPhotos(mapOf(
             "query" to mapOf(
                 "recordType" to "CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted",
                 "filterBy" to listOf(filter("direction", "STRING", "ASCENDING"), filter("startRank", "INT64", cursor)),
             ),
-            "resultsLimit" to 2 * PAGE_SIZE,
-            "desiredKeys" to PHOTO_KEYS,
+            "resultsLimit" to 2 * limit,
+            "desiredKeys" to keys,
             "zoneID" to PRIMARY_ZONE,
         ))
-        val body = result.json
+
+    override suspend fun page(cursor: Long, limit: Int): PhotoPage {
+        require(cursor >= 0 && limit in 1..pageSize)
+        val result = rankedRecords(cursor, limit, PHOTO_KEYS)
+        val records = records(result.json)
+        val masters = records.filter { it.string("recordType") == "CPLMaster" }.associateBy { it.string("recordName") }
+        val assets = records.filter { it.string("recordType") == "CPLAsset" }.take(limit)
+        val photos = assets.map { asset ->
+            val id = asset.string("recordName") ?: invalidResponse()
+            val masterRef = masterReference(asset) ?: invalidResponse()
+            val master = masters[masterRef] ?: invalidResponse()
+            photo(id, master, asset, result.session)
+        }
+        if (records.isNotEmpty() && photos.isEmpty()) invalidResponse()
+        // The Photos rank counts returned assets, including repetitions, independent of UI deduplication.
+        return PhotoPage(photos, (cursor + assets.size).takeIf { assets.isNotEmpty() && it > cursor })
+    }
+
+    override suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? {
+        try {
+            val count = photoCount()
+            if (count != null && count > 0) {
+                val first = dateAt(0)
+                val last = dateAt(count - 1)
+                if (first != null && last != null) {
+                    return findRankedDate(period, count, first, last)
+                }
+            }
+        } catch (failure: AppleFailure) {
+            if (failure.reason != FailureReason.InvalidResponse) throw failure
+        } catch (_: DateIndexUnavailable) {
+            // Fall back to the same paged listing used by the gallery.
+        }
+        return scanForDate(period)
+    }
+
+    private suspend fun photoCount(): Long? {
+        val result = client.queryPhotos(mapOf(
+            "query" to mapOf(
+                "recordType" to "HyperionIndexCountLookup",
+                "filterBy" to mapOf(
+                    "fieldName" to "indexCountID",
+                    "fieldValue" to mapOf("type" to "STRING_LIST", "value" to listOf("CPLAssetByAssetDateWithoutHiddenOrDeleted")),
+                    "comparator" to "IN",
+                ),
+            ),
+            "resultsLimit" to 1,
+            "zoneWide" to true,
+            "zoneID" to PRIMARY_ZONE,
+        ))
+        return (records(result.json).firstOrNull()?.value("itemCount") as? JsonPrimitive)?.asString?.toLongOrNull()
+    }
+
+    private suspend fun dateAt(rank: Long): Instant? =
+        records(rankedRecords(rank, 1, listOf("assetDate")).json)
+            .firstOrNull { it.string("recordType") == "CPLAsset" }?.let(::captureDate)
+
+    private suspend fun findRankedDate(
+        period: PhotoDateRange, count: Long, first: Instant, last: Instant,
+    ): DatedPhotoPage? {
+        val ascending = first <= last
+        var low = 0L
+        var high = count
+        var candidate: Instant? = null
+        while (low < high) {
+            val mid = low + (high - low) / 2
+            val date = when (mid) {
+                0L -> first
+                count - 1 -> last
+                else -> dateAt(mid) ?: throw DateIndexUnavailable()
+            }
+            if (if (ascending) date < period.start else date >= period.endExclusive) {
+                low = mid + 1
+            } else {
+                high = mid
+                candidate = date
+            }
+        }
+        if (candidate !in period) return null
+        val page = page(low)
+        val match = page.photos.firstOrNull { it.metadata.capturedAt in period } ?: throw DateIndexUnavailable()
+        return DatedPhotoPage(low, page, match)
+    }
+
+    private fun records(body: JsonObject): List<JsonObject> {
         val error = body.string("serverErrorCode")
         if (error != null) {
             val reason = when (error) {
@@ -39,19 +127,8 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
             }
             throw AppleFailure(reason, phase = ApplePhase.Photos)
         }
-        val records = (body.get("records") as? JsonArray)?.map { it as? JsonObject ?: invalidResponse() }
+        return (body.get("records") as? JsonArray)?.map { it as? JsonObject ?: invalidResponse() }
             ?: invalidResponse()
-        val masters = records.filter { it.string("recordType") == "CPLMaster" }.associateBy { it.string("recordName") }
-        val assets = records.filter { it.string("recordType") == "CPLAsset" }
-        val photos = assets.map { asset ->
-            val id = asset.string("recordName") ?: invalidResponse()
-            val masterRef = masterReference(asset) ?: invalidResponse()
-            val master = masters[masterRef] ?: invalidResponse()
-            photo(id, master, asset, result.session)
-        }
-        if (records.isNotEmpty() && photos.isEmpty()) invalidResponse()
-        // The Photos rank counts returned assets, including repetitions, independent of UI deduplication.
-        return PhotoPage(photos, (cursor + assets.size).takeIf { assets.isNotEmpty() && it > cursor })
     }
 
     override fun canMoveToTrash(photo: Photo) = photo.sources?.trashRecord != null
@@ -226,17 +303,21 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
             else -> "application/octet-stream"
         }
         val metadata = PhotoMetadata(
-            capturedAt = (asset.value("assetDate") as? JsonPrimitive)?.asString?.toLongOrNull()
-                ?.takeUnless { it == 0L }?.let(Instant::ofEpochMilli),
+            capturedAt = captureDate(asset),
             width = (master.value("resOriginalWidth") as? JsonPrimitive)?.asString?.toIntOrNull()?.takeIf { it > 0 },
             height = (master.value("resOriginalHeight") as? JsonPrimitive)?.asString?.toIntOrNull()?.takeIf { it > 0 },
             bytes = renditions.original?.bytes,
+            isScreenshot = (asset.value("assetSubtypeV2") as? JsonPrimitive)?.asString?.toIntOrNull() == SCREENSHOT_SUBTYPE,
         )
         val trash = trashRecord(asset)
         val sources = MediaSources(session, master.string("recordName") ?: invalidResponse(),
             trash?.zone ?: PRIMARY_ZONE, renditions, trash)
-        return Photo(id, filename, mime, video, metadata, sources)
+        return Photo(id, filename, mime, video, metadata, sources, asset.string("recordChangeTag"))
     }
+
+    private fun captureDate(asset: JsonObject): Instant? =
+        (asset.value("assetDate") as? JsonPrimitive)?.asString?.toLongOrNull()
+            ?.takeUnless { it == 0L }?.let(Instant::ofEpochMilli)
 
     private fun trashRecord(asset: JsonObject): TrashRecord? {
         val changeTag = asset.string("recordChangeTag") ?: return null
@@ -279,11 +360,13 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
     private fun filter(field: String, type: String, value: Any) =
         mapOf("fieldName" to field, "fieldValue" to mapOf("type" to type, "value" to value), "comparator" to "EQUALS")
 
+    private class DateIndexUnavailable : Exception()
+
     private companion object {
-        const val PAGE_SIZE = 30
+        const val SCREENSHOT_SUBTYPE = 3
         val PHOTO_KEYS = listOf(
             "masterRef", "recordChangeTag", "filenameEnc", "itemType", "isDeleted", "resOriginalRes",
-            "resOriginalFileType", "resOriginalWidth", "resOriginalHeight", "assetDate", "resJPEGThumbRes",
+            "resOriginalFileType", "resOriginalWidth", "resOriginalHeight", "assetDate", "assetSubtypeV2", "resJPEGThumbRes",
             "resJPEGMedRes", "resJPEGLargeRes", "resVidSmallRes", "resVidMedRes", "resVidFullRes",
         )
         val PRIMARY_ZONE = mapOf("zoneName" to "PrimarySync", "zoneType" to "REGULAR_CUSTOM_ZONE")

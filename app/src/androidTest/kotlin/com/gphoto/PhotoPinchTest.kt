@@ -1,6 +1,7 @@
 package com.gphoto
 
 import android.graphics.Rect
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -104,6 +105,72 @@ class PhotoPinchTest {
             tap(firstPhoto { it > standard })
             awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
         }
+    }
+
+    @Test
+    fun dateJumpAndOriginalAspectWorkFromTheLibraryControls() {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            val square = awaitLabel("gPhoto-01.jpg")
+            assertEquals(square.width(), square.height())
+            tap(awaitLabel("Library options", "Mediathek-Optionen"))
+            tap(awaitLabel("Original aspect ratio", "Original-Seitenverhältnis"))
+            val original = awaitNode { node ->
+                if (node.contentDescription?.toString() != "gPhoto-01.jpg") false
+                else Rect().also(node::getBoundsInScreen).let { it.width() > it.height() }
+            }
+            assertEquals(1.25, original.width().toDouble() / original.height(), 0.02)
+            tap(awaitLabel("Library options", "Mediathek-Optionen"))
+            tap(awaitLabel("Original aspect ratio", "Original-Seitenverhältnis"))
+
+            tap(awaitLabel("Jump to date", "Zu Datum springen"))
+            setField("2025")
+            tap(awaitLabel("Jump", "Springen"))
+            awaitLabel("gPhoto-11.jpg")
+            assertFalse(visibleNodes().any { it.contentDescription?.toString() == "gPhoto-01.jpg" })
+            tap(awaitLabel("Jump to date", "Zu Datum springen"))
+            setField("1901")
+            tap(awaitLabel("Jump", "Springen"))
+            awaitLabel("No photos or videos in this period.", "Keine Fotos oder Videos in diesem Zeitraum.")
+            awaitLabel("gPhoto-11.jpg")
+        }
+    }
+
+    @Test
+    fun librarySearchFindsDatesFilenamesAndFiltersViewerResults() {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            tap(awaitLabel("Search", "Suchen"))
+            setField("2025-12")
+            tap(awaitLabel("Screenshots", "Bildschirmfotos"))
+            tap(awaitLabel("gPhoto-18.jpg"))
+            awaitLabel("Photo info", "Fotoinfo")
+            awaitLabel("1 / 1")
+            assertTrue(automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK))
+            awaitLabel("Close search", "Suche schließen")
+            setField("gPhoto-Demo")
+            tap(awaitLabel("Videos"))
+            awaitLabel("gPhoto-Demo.mp4")
+            assertFalse(visibleNodes().any { it.contentDescription?.toString() == "gPhoto-18.jpg" })
+        }
+    }
+
+    private fun awaitLabel(vararg labels: String): Rect = awaitNode {
+        it.text?.toString() in labels || it.contentDescription?.toString() in labels
+    }
+
+    private fun setField(value: String) {
+        awaitNode { it.isEditable }
+        val field = visibleNodes().first { it.isEditable }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+        }
+        assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+        awaitLabel(value)
     }
 
     private fun assertGridZoomFollowsFingers(tile: Rect, width: Int) {

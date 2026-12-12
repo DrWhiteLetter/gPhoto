@@ -24,9 +24,29 @@ data class TwoFactorChallenge(val supportsDevice: Boolean, val phones: List<Trus
 enum class SessionState { SignedOut, ReauthenticationRequired, Restored }
 
 interface PhotoLibrary {
-    suspend fun page(cursor: Long): PhotoPage
+    val pageSize: Int
+    suspend fun page(cursor: Long, limit: Int = pageSize): PhotoPage
+    suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? = scanForDate(period)
     suspend fun preview(photo: Photo, size: PreviewSize): ByteArray?
     suspend fun download(photo: Photo, destination: OutputStream)
+}
+
+data class PhotoDateRange(val start: Instant, val endExclusive: Instant) {
+    init { require(start < endExclusive) }
+
+    operator fun contains(date: Instant?): Boolean = date != null && date >= start && date < endExclusive
+}
+
+data class DatedPhotoPage(val startCursor: Long, val page: PhotoPage, val firstMatch: Photo)
+
+internal suspend fun PhotoLibrary.scanForDate(period: PhotoDateRange): DatedPhotoPage? {
+    var cursor = 0L
+    while (true) {
+        val page = page(cursor)
+        val match = page.photos.firstOrNull { it.metadata.capturedAt in period }
+        if (match != null) return DatedPhotoPage(cursor, page, match)
+        cursor = page.nextCursor?.takeIf { it > cursor } ?: return null
+    }
 }
 
 interface VideoLibrary {
@@ -63,6 +83,7 @@ data class PhotoMetadata(
     val width: Int? = null,
     val height: Int? = null,
     val bytes: Long? = null,
+    val isScreenshot: Boolean = false,
 )
 
 class Photo internal constructor(
@@ -72,10 +93,12 @@ class Photo internal constructor(
     val isVideo: Boolean,
     val metadata: PhotoMetadata,
     internal val sources: MediaSources?,
+    val previewRevision: String?,
 ) {
     constructor(
         id: String, filename: String?, mimeType: String, isVideo: Boolean = false, metadata: PhotoMetadata = PhotoMetadata(),
-    ) : this(id, filename, mimeType, isVideo, metadata, null)
+        previewRevision: String? = null,
+    ) : this(id, filename, mimeType, isVideo, metadata, null, previewRevision)
 }
 data class PhotoPage(val photos: List<Photo>, val nextCursor: Long?)
 

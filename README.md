@@ -16,7 +16,11 @@ Der erste Build erzeugt einen lokalen Debug-Schlüssel in `.local/`. Die App-ID 
 
 Wähle **Demo öffnen**, tippe im Raster auf ein Foto und dann auf das **Download-Symbol**, um das Original zu speichern. Wähle im Android-Dateidialog einen Ordner, etwa einen Unterordner in **Dokumente**.
 
-Die Mediathek zeigt ein kompaktes Raster und die Anzahl der geladenen Objekte. Beim Öffnen lädt gPhoto weitere Seiten, solange am Ende des sichtbaren Rasters noch Platz ist. Im Menü der Mediathek kannst du auf größere Miniaturen wechseln. Übersicht, Bildansicht und Fotoinfo folgen dem hellen oder dunklen Systemdesign.
+Die Mediathek lädt beim Scrollen automatisch weitere Objekte. Über **Jahre**, **Monate** und **Alle** wechselst du die Rasteransicht. Mit dem Kalendersymbol springst du zum Aufnahmedatum eines Jahres oder Monats. Dazu sucht gPhoto im iCloud-Datumsindex. Bei fehlendem Index durchsucht die App die Metadaten seitenweise.
+
+Im Menü der Mediathek kannst du größere Miniaturen wählen, das **Original-Seitenverhältnis** für das Raster einschalten und erkannte Bildschirmfotos ausblenden. Die Darstellungsoptionen werden auf dem Gerät gespeichert. Übersicht, Bildansicht und Fotoinfo folgen dem hellen oder dunklen Systemdesign.
+
+Über die Lupe suchst du nach Dateiname oder Aufnahmedatum, etwa `2025-12` oder `Dezember 2025`. Die Suche lädt bei Bedarf weitere Seiten der persönlichen Mediathek. Mit **Fotos**, **Videos** und **Bildschirmfotos** lässt sich die Suche eingrenzen. Die Bildansicht blättert innerhalb der Treffer.
 
 Über das Papierkorb-Symbol verschiebst du das ausgewählte Objekt nach Bestätigung nach „Zuletzt gelöscht“. In der Demo wird das Objekt für die laufende Demo-Sitzung aus dem Raster entfernt. Bei Bedarf kannst du sie direkt in iCloud-Fotos wiederherstellen. [Apple zum Wiederherstellen von Fotos](https://support.apple.com/de-de/guide/icloud/-mm08b49040b5/icloud)
 
@@ -28,7 +32,7 @@ Ziehe zwei Finger auf einem geöffneten Foto auseinander oder zusammen, um es zu
 
 In der Bildansicht wechselst du per horizontalem Wisch oder Filmstreifen zum nächsten Foto. Wische auf dem Bild nach oben oder tippe auf das **Info-Symbol**, um die verfügbaren Metadaten zu sehen. Ziehe ein Foto in Ausgangsgröße nach unten, um es zu schließen. Es wird beim Loslassen bis zu seiner Kachel in der Mediathek verkleinert.
 
-gPhoto hält Vorschauen im Arbeitsspeicher. Raster und Detailansicht haben getrennte, heapabhängige Budgets. Miniaturen bleiben zusätzlich im privaten App-Cache, auch wenn sie aus dem Arbeitsspeicher verdrängt wurden. Bei Bedarf liest gPhoto sie lokal. Der Dateicache ist auf 128 MiB und 2.500 Miniaturen begrenzt und gilt für die laufende Mediathek. Abmelden oder Aktualisieren leert den Cache. Abgelaufene iCloud-Medienlinks erneuert die App für das jeweilige Objekt.
+gPhoto speichert Miniaturen und den letzten sichtbaren Ausschnitt der Mediathek im privaten App-Cache. Beim erneuten Start prüft die App den Fotozugriff bei Apple, zeigt die vorhandenen Miniaturen lokal und aktualisiert den Ausschnitt im Hintergrund. Neue Vorschauen werden zuerst für sichtbare Kacheln geladen und kurz eingeblendet. Der Dateicache ist pro Mediathek auf 128 MiB und 2.500 Miniaturen begrenzt. Beim Abmelden werden die iCloud-Vorschauen gelöscht. Eine neue Revision lädt die Vorschau des geänderten Fotos erneut. Abgelaufene iCloud-Medienlinks erneuert die App für das jeweilige Objekt.
 
 Die Videowiedergabe lädt eine verfügbare Rendition bis 160 MiB vorübergehend in den privaten App-Speicher. Android muss den Codec unterstützen. Die Wiedergabe pausiert in der Fotoinfo und im Hintergrund. Beim Verlassen des Videos wird die temporäre Datei aufgeräumt. Die Demo enthält einen synthetischen H.264-Clip.
 

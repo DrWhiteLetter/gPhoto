@@ -98,6 +98,7 @@ private val lightViewerColors = lightColorScheme(
 @Composable
 internal fun PhotoViewer(
     state: PhotoState,
+    photos: List<Photo>,
     selected: Photo,
     library: PhotoLibrary,
     previews: PreviewCache,
@@ -110,7 +111,6 @@ internal fun PhotoViewer(
     canMoveToTrash: (Photo) -> Boolean,
     onMoveToTrash: (Photo) -> Unit,
 ) {
-    val photos = state.page.photos
     val initialPage = photos.indexOfFirst { it.id == selected.id }.coerceAtLeast(0)
     val pager = rememberPagerState(initialPage = initialPage) { photos.size }
     val photo = photos.getOrNull(pager.currentPage) ?: selected
@@ -118,7 +118,7 @@ internal fun PhotoViewer(
     val scope = rememberCoroutineScope()
     var infoOpen by rememberSaveable { mutableStateOf(false) }
     var trashCandidate by remember { mutableStateOf<Photo?>(null) }
-    val navigationEnabled = state.busy == null && state.pendingExport == null
+    val navigationEnabled = state.canBrowse && state.pendingExport == null
 
     val density = LocalDensity.current
     val dragRange = with(density) { 360.dp.toPx() }
@@ -262,7 +262,7 @@ internal fun PhotoViewer(
                         horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val actionsEnabled = interactionEnabled && !pager.isScrollInProgress
+                        val actionsEnabled = interactionEnabled && state.busy == null && !pager.isScrollInProgress
                         ViewerAction(
                             icon = rememberVectorPainter(Icons.Outlined.Info),
                             label = stringResource(R.string.viewer_info),

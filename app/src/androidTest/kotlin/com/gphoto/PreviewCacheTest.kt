@@ -20,6 +20,62 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PreviewCacheTest {
     @Test
+    fun restoredViewportWarmsFromDiskAndOnlyChangedRevisionsFetchAgain() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "thumbnail-restart-test-").toFile()
+        val demo = DemoLibrary()
+        val photo = demo.page(0).photos.first()
+        val originalBytes = requireNotNull(demo.preview(photo, PreviewSize.Thumbnail))
+        val requests = AtomicInteger()
+        fun source() = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
+                requests.incrementAndGet()
+                return originalBytes
+            }
+        }
+        try {
+            val first = GalleryDiskCache(directory).openCloud("account-a")
+            val firstProcess = PreviewCache(persistent = { first })
+            assertNotNull(firstProcess.load(source(), photo, PreviewSize.Thumbnail))
+            first.writeSnapshot(GallerySnapshot(12, listOf(photo)))
+            firstProcess.clear()
+
+            val restarted = GalleryDiskCache(directory)
+            val second = restarted.openCloud("account-a")
+            val viewport = requireNotNull(second.readSnapshot())
+            val cached = viewport.photos.single()
+            assertEquals(12L, viewport.startRank)
+            assertEquals(photo.id, cached.id)
+            assertEquals(photo.metadata.capturedAt, cached.metadata.capturedAt)
+            assertEquals(photo.previewRevision, cached.previewRevision)
+            val secondSource = source()
+            val secondProcess = PreviewCache(persistent = { second })
+            secondProcess.warmThumbnail(secondSource, cached)
+            val warmed = secondProcess.cached(secondSource, cached, PreviewSize.Thumbnail)
+            assertNotNull(warmed)
+            assertSame(warmed, secondProcess.load(secondSource, photo, PreviewSize.Thumbnail))
+            assertEquals(1, requests.get())
+
+            val updated = Photo(
+                photo.id, photo.filename, photo.mimeType, metadata = photo.metadata, previewRevision = "edited-2",
+            )
+            assertNotNull(secondProcess.load(secondSource, updated, PreviewSize.Thumbnail))
+            assertEquals(2, requests.get())
+
+            val other = restarted.openCloud("account-b")
+            assertNull(other.readSnapshot())
+            assertNull(other.readThumbnail(photo))
+            assertNull(second.readThumbnail(updated))
+            other.writeThumbnail(photo, originalBytes)
+            restarted.clearCloud()
+            other.writeThumbnail(photo, originalBytes)
+            assertNull(restarted.openCloud("account-b").readThumbnail(photo))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun reopeningTheSamePhotoReusesItsPreviewAtEachSize() = runBlocking {
         val demo = DemoLibrary()
         val photo = demo.page(0).photos.first()

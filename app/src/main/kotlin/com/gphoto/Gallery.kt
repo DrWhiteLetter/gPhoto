@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -43,7 +44,6 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -57,6 +57,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
@@ -70,12 +72,20 @@ internal enum class GalleryZoom(val tileWidth: Int, val title: Int, val datePatt
 }
 
 private const val PHOTO_KEY_PREFIX = "photo:"
+private const val GALLERY_FOOTER_KEY = "gallery-footer"
+internal val Photo.galleryKey get() = PHOTO_KEY_PREFIX + id
+
+internal fun Photo.galleryAspectRatio(): Float {
+    val width = metadata.width?.takeIf { it > 0 } ?: return 1f
+    val height = metadata.height?.takeIf { it > 0 } ?: return 1f
+    return (width.toFloat() / height).coerceIn(0.2f, 5f)
+}
 
 internal sealed interface GalleryEntry {
     val key: String
 
     data class Media(val photo: Photo) : GalleryEntry {
-        override val key = PHOTO_KEY_PREFIX + photo.id
+        override val key = photo.galleryKey
     }
 
     data class Period(val firstPhotoId: String, val label: String) : GalleryEntry {
@@ -173,14 +183,16 @@ private fun Modifier.galleryPinch(
 @Composable
 internal fun Gallery(
     state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, zoom: GalleryZoom,
+    entries: List<GalleryEntry>, originalAspect: Boolean,
     onTileBounds: (Rect) -> Unit,
     onZoom: (GalleryZoom, Offset, Offset) -> Unit,
+    onOpenPeriod: (String) -> Unit,
 ) {
-    val locale = LocalConfiguration.current.locales[0]
-    val photos = state.page.photos
-    val entries = remember(photos, zoom, locale) { galleryEntries(photos, zoom, locale) }
     val latestState by rememberUpdatedState(state)
     val latestEntries by rememberUpdatedState(entries)
+    val visibleKeys = remember(gridState) {
+        derivedStateOf { gridState.layoutInfo.visibleItemsInfo.mapTo(HashSet()) { it.key } }
+    }
     val scope = rememberCoroutineScope()
     val frame = rememberGraphicsLayer()
     var transform by remember { mutableStateOf(GalleryTransform()) }
@@ -199,7 +211,7 @@ internal fun Gallery(
             current.scale <= 1f / 1.18f -> 1
             else -> 0
         }
-        val target = GalleryZoom.entries.getOrNull(zoom.ordinal + step)
+        val target = GalleryZoom.entries.getOrNull(zoom.ordinal + step).takeIf { state.search == null }
         settle = if (finished && target != null && target != zoom) {
             // Keep the frame under the fingers visible while the grid lays out the new columns.
             blend = 0f
@@ -226,32 +238,54 @@ internal fun Gallery(
     LaunchedEffect(gridState, model) {
         snapshotFlow {
             val current = latestState
-            val last = latestEntries.lastOrNull()
             val layout = gridState.layoutInfo
-            current.page.nextCursor?.takeIf {
-                last != null && current.autoFillAllowed && current.busy == null && current.feedback == null &&
-                    current.marked.isEmpty() && gridState.firstVisibleItemIndex == 0 &&
-                    gridState.firstVisibleItemScrollOffset == 0 && layout.totalItemsCount == latestEntries.size + 1 &&
-                    layout.visibleItemsInfo.any { item ->
-                        item.key == last.key && item.offset.y + item.size.height <= layout.viewportEndOffset
-                    }
+            val visibleEnd = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+            current.visiblePage.nextCursor?.takeIf {
+                current.canAutoLoad && current.busy == null && current.feedback == null && current.selected == null &&
+                    current.marked.isEmpty() && current.dateTarget == null &&
+                    layout.totalItemsCount == latestEntries.size + current.gridLeadingItems + 1 &&
+                    visibleEnd >= (layout.totalItemsCount - 3).coerceAtLeast(0)
             }
-        }.filterNotNull().collect(model::fillVisibleGallery)
+        }.filterNotNull().collect(model::loadNearEnd)
     }
-    val selectedKey = state.selected?.let { PHOTO_KEY_PREFIX + it.id }
+    LaunchedEffect(gridState, model) {
+        snapshotFlow {
+            val current = latestState
+            if (current.screen != Screen.Cloud || current.cachedGallery || current.search != null ||
+                current.selected != null || current.marked.isNotEmpty() ||
+                current.busy != null && current.busy != Action.Prefetch
+            ) {
+                emptyList()
+            } else {
+                gridState.layoutInfo.visibleItemsInfo.mapNotNull {
+                    (it.key as? String)?.takeIf { key -> key.startsWith(PHOTO_KEY_PREFIX) }?.removePrefix(PHOTO_KEY_PREFIX)
+                }.take(GalleryDiskCache.MAX_SNAPSHOT_PHOTOS)
+            }
+        }.collectLatest { visible ->
+            if (visible.isNotEmpty()) {
+                delay(225)
+                model.rememberViewport(visible)
+            }
+        }
+    }
+    LaunchedEffect(gridState, state.cachedGallery) {
+        if (state.cachedGallery) gridState.requestScrollToItem(0)
+    }
+    val selectedKey = state.selected?.galleryKey
     LaunchedEffect(gridState, selectedKey, entries) {
         if (selectedKey == null || gridState.layoutInfo.visibleItemsInfo.any { it.key == selectedKey }) return@LaunchedEffect
         val index = entries.indexOfFirst { it.key == selectedKey }
         if (index >= 0) {
-            val feedbackItems = if (state.feedback != null && state.marked.isEmpty()) 1 else 0
-            gridState.scrollToItem(index + feedbackItems)
+            gridState.scrollToItem(index + state.gridLeadingItems)
         }
     }
     val gap = if (zoom.isOverview) 1.dp else 3.dp
     val background = MaterialTheme.colorScheme.background
     Box(
         Modifier.fillMaxSize().clipToBounds()
-            .galleryPinch({ onTransform(it) }, { current, finished -> onEnd(current, finished) }),
+            .then(if (state.search == null) Modifier.galleryPinch(
+                { onTransform(it) }, { current, finished -> onEnd(current, finished) },
+            ) else Modifier),
     ) {
         LazyVerticalGrid(
             modifier = Modifier.fillMaxSize().drawWithContent {
@@ -278,12 +312,23 @@ internal fun Gallery(
             verticalArrangement = Arrangement.spacedBy(gap),
         ) {
             state.feedback?.takeIf { state.marked.isEmpty() }?.let { feedback ->
-                item(span = { GridItemSpan(maxLineSpan) }) {
+                item(key = "gallery-feedback", span = { GridItemSpan(maxLineSpan) }) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         FeedbackCard(feedback)
                         if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
                             Button(onClick = model::approve, enabled = state.busy == null) {
                                 Text(stringResource(R.string.approve))
+                            }
+                        }
+                    }
+                }
+            }
+            if (state.hasPreviousPage) {
+                item(key = "gallery-previous", span = { GridItemSpan(maxLineSpan) }) {
+                    if (state.marked.isEmpty()) {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            TextButton(onClick = model::previousPage, enabled = state.busy == null) {
+                                Text(stringResource(R.string.library_previous))
                             }
                         }
                     }
@@ -295,22 +340,29 @@ internal fun Gallery(
                 contentType = { it is GalleryEntry.Period },
             ) { entry ->
                 when (entry) {
-                    is GalleryEntry.Period -> GalleryDateLabel(entry.label)
+                    is GalleryEntry.Period -> GalleryDateLabel(entry.label, state.canBrowse && state.marked.isEmpty()) {
+                        onOpenPeriod(entry.firstPhotoId)
+                    }
                     is GalleryEntry.Media -> GalleryTile(
-                        entry.photo, state, model, zoom,
+                        entry.photo, state, model, zoom, originalAspect,
+                        loadPreview = !state.cachedGallery && entry.key in visibleKeys.value,
                         returnBounds = onTileBounds.takeIf { entry.key == selectedKey },
                     )
                 }
             }
-            item(span = { GridItemSpan(maxLineSpan) }) {
+            item(key = GALLERY_FOOTER_KEY, span = { GridItemSpan(maxLineSpan) }) {
                 Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
                     when {
+                        state.cachedGallery && state.feedback == null -> Unit
+                        state.busy in setOf(Action.DateJump, Action.Search) -> Unit
                         state.busy != null -> Text(stringResource(state.busy.title))
                         state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
-                        state.feedback != null -> TextButton(onClick = model::nextPage) { Text(stringResource(R.string.retry)) }
-                        state.page.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
+                        state.feedback != null -> TextButton(onClick = model::retryGallery) { Text(stringResource(R.string.retry)) }
+                        state.visiblePage.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
                             Text(stringResource(R.string.load_more))
                         }
+                        entries.isEmpty() && state.search?.query != null -> Text(stringResource(R.string.library_no_search_matches))
+                        state.search != null -> Unit
                         entries.isEmpty() -> Text(stringResource(R.string.empty))
                     }
                 }
@@ -320,10 +372,11 @@ internal fun Gallery(
 }
 
 @Composable
-private fun GalleryDateLabel(label: String) {
+private fun GalleryDateLabel(label: String, enabled: Boolean, onClick: () -> Unit) {
     Box {
         Surface(
-            modifier = Modifier.padding(start = 7.dp, top = 7.dp, bottom = 3.dp),
+            modifier = Modifier.padding(start = 7.dp, top = 7.dp, bottom = 3.dp)
+                .clip(RoundedCornerShape(6.dp)).clickable(enabled = enabled, onClick = onClick),
             shape = RoundedCornerShape(6.dp),
             color = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
@@ -341,6 +394,8 @@ private fun GalleryDateLabel(label: String) {
 @Composable
 private fun GalleryTile(
     photo: Photo, state: PhotoState, model: PhotoViewModel, zoom: GalleryZoom,
+    originalAspect: Boolean,
+    loadPreview: Boolean,
     returnBounds: ((Rect) -> Unit)?,
 ) {
     val radius = when (zoom) {
@@ -351,13 +406,13 @@ private fun GalleryTile(
     val selectionActive = state.marked.isNotEmpty()
     val marked = photo.id in state.marked
     Box(
-        Modifier.fillMaxWidth().aspectRatio(1f)
+        Modifier.fillMaxWidth().aspectRatio(if (originalAspect) photo.galleryAspectRatio() else 1f)
             .then(if (returnBounds == null) Modifier else Modifier.onGloballyPositioned { returnBounds(it.boundsInRoot()) }
                 .graphicsLayer { alpha = 0f })
             .clip(RoundedCornerShape(radius))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .combinedClickable(
-                enabled = state.busy == null && state.selected == null,
+                enabled = state.canBrowse && state.selected == null,
                 onClickLabel = stringResource(if (selectionActive) R.string.selection_toggle else R.string.detail),
                 onLongClickLabel = stringResource(R.string.selection_toggle),
                 onLongClick = { model.toggleMarked(photo) },
@@ -366,7 +421,10 @@ private fun GalleryTile(
             .then(if (selectionActive) Modifier.semantics { selected = marked } else Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        Preview(model.previews, model.library, photo, PreviewSize.Thumbnail, smallThumbnail = zoom.isOverview)
+        Preview(
+            model.previews, model.library, photo, PreviewSize.Thumbnail,
+            smallThumbnail = zoom.isOverview, originalAspect = originalAspect, allowLoad = loadPreview,
+        )
         if (photo.isVideo) {
             if (zoom.isOverview) {
                 Icon(

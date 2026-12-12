@@ -57,6 +57,7 @@ class AppleClient internal constructor(
     private var frame = ""
     private var pending: Pending? = null
     @Volatile private var services: Services? = null
+    internal val photoAccountId: String? get() = services?.takeIf { it.photos != null }?.accountId
 
     override suspend fun login(username: String, password: CharArray): TwoFactorChallenge? = try {
         mutex.withLock {
@@ -199,6 +200,8 @@ class AppleClient internal constructor(
         saveSession(current)
         PhotoQuery(current, result)
     }
+
+    internal suspend fun checkPhotoAccess() = withPhotoService { ensurePhotoAuthorization(it) }
 
     private suspend fun ensurePhotoAuthorization(current: Services) {
         if (photoAuthorized) return

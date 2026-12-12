@@ -3,6 +3,7 @@ package com.gphoto
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -15,6 +16,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -27,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.filled.PlayArrow
@@ -42,6 +46,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -53,6 +58,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gphoto.core.ApplePhase
@@ -61,6 +67,8 @@ import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PreviewSize
 import java.text.NumberFormat
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 
@@ -97,14 +105,26 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val state by model.state.collectAsStateWithLifecycle()
     val incoming by model.incomingPhotos.collectAsStateWithLifecycle()
     UploadDialog(incoming, state, model)
-    val gridState = key(state.screen) { rememberLazyGridState() }
+    val libraryGridState = key(state.screen) { rememberLazyGridState() }
+    val searchGridState = rememberLazyGridState()
+    val gridState = if (state.search == null) libraryGridState else searchGridState
     var gridZoom by rememberSaveable { mutableStateOf(GalleryZoom.Standard) }
+    val zoom = if (state.search == null) gridZoom else GalleryZoom.Standard
+    val context = LocalContext.current
+    val options = remember(context) { context.getSharedPreferences("library-display", Context.MODE_PRIVATE) }
+    var originalAspect by remember { mutableStateOf(options.getBoolean("original-aspect", false)) }
+    var hideScreenshots by remember { mutableStateOf(options.getBoolean("hide-screenshots", false)) }
+    var jumpYear by rememberSaveable { mutableStateOf<Int?>(null) }
     val locale = LocalConfiguration.current.locales[0]
-    val photos = state.page.photos
-    val hasFeedback = state.feedback != null && state.marked.isEmpty()
+    val rawPhotos = state.visiblePage.photos
+    val showScreenshots = !hideScreenshots || state.search?.query?.media == MediaFilter.Screenshots
+    val photos = remember(rawPhotos, showScreenshots) {
+        if (showScreenshots) rawPhotos else rawPhotos.filterNot { it.metadata.isScreenshot }
+    }
+    val entries = remember(photos, zoom, locale) { galleryEntries(photos, zoom, locale) }
     val density = LocalDensity.current
     fun changeZoom(target: GalleryZoom, focus: Offset = Offset.Unspecified, destination: Offset = focus) {
-        if (target == gridZoom) return
+        if (target == gridZoom || state.search != null) return
         if (focus == Offset.Unspecified && !gridState.canScrollBackward) {
             gridState.requestScrollToItem(0)
         } else {
@@ -112,7 +132,6 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
             if (anchor != null) {
                 val index = galleryEntries(photos, target, locale).indexOfFirst { it.key == anchor.key }
                 if (index >= 0) {
-                    val feedbackItems = if (hasFeedback) 1 else 0
                     val anchorY = if (focus == Offset.Unspecified) anchor.offset.y else {
                         val fraction = ((focus.y - anchor.offset.y) / anchor.size.height).coerceIn(0f, 1f)
                         val tileWidth = with(density) {
@@ -121,13 +140,40 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                             val columns = ((available + gap) / (target.tileWidth.dp.roundToPx() + gap)).coerceAtLeast(1)
                             (available - gap * (columns - 1)).toFloat() / columns
                         }
-                        (destination.y - fraction * tileWidth).roundToInt()
+                        val photo = photos.firstOrNull { it.galleryKey == anchor.key }
+                        val aspect = if (originalAspect) photo?.galleryAspectRatio() ?: 1f else 1f
+                        (destination.y - fraction * tileWidth / aspect).roundToInt()
                     }
-                    gridState.requestScrollToItem(index + feedbackItems, -anchorY)
+                    gridState.requestScrollToItem(index + state.gridLeadingItems, -anchorY)
                 }
             }
         }
         gridZoom = target
+    }
+    fun openPeriod(photoId: String) {
+        val targetZoom = if (gridZoom == GalleryZoom.Years) GalleryZoom.Months else GalleryZoom.Standard
+        val targetEntries = galleryEntries(photos, targetZoom, locale)
+        val index = targetEntries.indexOfFirst { it is GalleryEntry.Media && it.photo.id == photoId }
+        if (index >= 0) {
+            val heading = targetEntries.getOrNull(index - 1) is GalleryEntry.Period
+            gridState.requestScrollToItem(index - (if (heading) 1 else 0) + state.gridLeadingItems)
+            gridZoom = targetZoom
+        }
+    }
+    LaunchedEffect(state.dateTarget, state.busy) {
+        val target = state.dateTarget ?: return@LaunchedEffect
+        if (state.busy != null) return@LaunchedEffect
+        val index = entries.indexOfFirst { it is GalleryEntry.Media && it.photo.id == target }
+        val heading = index > 0 && entries[index - 1] is GalleryEntry.Period
+        gridState.requestScrollToItem((index - (if (heading) 1 else 0)).coerceAtLeast(0) + state.gridLeadingItems)
+        model.consumeDateTarget()
+    }
+    val initialJumpYear = jumpYear
+    if (initialJumpYear != null && state.search == null && state.screen in listOf(Screen.Demo, Screen.Cloud)) {
+        LibraryDateDialog(initialJumpYear, enabled = state.busy == null, onDismiss = { jumpYear = null }, onJump = { period ->
+            jumpYear = null
+            model.jumpTo(period)
+        })
     }
     val snackbar = remember { SnackbarHostState() }
     val trashedMessage = stringResource(if (state.screen == Screen.Demo) R.string.trash_demo_done else R.string.trash_done)
@@ -137,7 +183,13 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
             model.dismissTrashNotice()
         }
     }
-    val context = LocalContext.current
+    val noDate = stringResource(R.string.library_no_date_matches)
+    LaunchedEffect(state.dateNotFound) {
+        if (state.dateNotFound) {
+            snackbar.showSnackbar(noDate)
+            model.dismissDateNotice()
+        }
+    }
     LaunchedEffect(state.shareIntent) {
         val intent = state.shareIntent ?: return@LaunchedEffect
         model.consumeShareIntent()
@@ -168,6 +220,8 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val back: (() -> Unit)? = when {
         state.selected != null -> if (state.busy == Action.Export) model::cancelExport else ({ model.select(null) })
         state.marked.isNotEmpty() -> if (state.busy == Action.Share) model::cancelShare else model::clearMarked
+        state.search != null -> model::closeSearch
+        state.busy == Action.DateJump -> model::cancelLibraryLookup
         state.screen == Screen.Demo -> model::leaveDemo
         state.screen in listOf(Screen.Login, Screen.Verification) -> model::signOut
         else -> null
@@ -187,13 +241,44 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                     TopAppBar(
                         title = { Text(pluralStringResource(R.plurals.selection_count, state.marked.size, state.marked.size)) },
                         navigationIcon = {
-                            IconButton(onClick = model::clearMarked, enabled = state.busy == null) {
+                            IconButton(onClick = model::clearMarked, enabled = state.canBrowse) {
                                 Icon(Icons.Filled.Close, stringResource(R.string.selection_clear))
                             }
                         },
                     )
                 } else if (state.screen == Screen.Demo || state.screen == Screen.Cloud) {
-                    LibraryHeader(state, model, gridZoom, onGridZoom = { changeZoom(it) })
+                    val search = state.search
+                    if (search != null) {
+                        LibrarySearchBar(search, state.busy == null, onSearch = { query ->
+                            searchGridState.requestScrollToItem(0)
+                            model.search(query)
+                        }, onClose = model::closeSearch)
+                    } else {
+                        Column {
+                            LibraryHeader(
+                                state, model, gridZoom, originalAspect, hideScreenshots,
+                                onGridZoom = { changeZoom(it) },
+                                onOriginalAspect = {
+                                    originalAspect = !originalAspect
+                                    options.edit { putBoolean("original-aspect", originalAspect) }
+                                },
+                                onHideScreenshots = {
+                                    hideScreenshots = !hideScreenshots
+                                    options.edit { putBoolean("hide-screenshots", hideScreenshots) }
+                                },
+                                onSearch = {
+                                    searchGridState.requestScrollToItem(0)
+                                    model.openSearch()
+                                },
+                            )
+                            LibraryNavigation(gridZoom, state.busy == null, { changeZoom(it) }) {
+                                val anchor = gridState.layoutInfo.visibleItemsInfo.galleryAnchor(Offset.Unspecified)
+                                val photo = photos.firstOrNull { it.galleryKey == anchor?.key }
+                                jumpYear = photo?.metadata?.capturedAt?.atZone(ZoneId.systemDefault())?.year
+                                    ?: LocalDate.now().year
+                            }
+                        }
+                    }
                 } else {
                     TopAppBar(
                         title = { Text(stringResource(if (state.screen == Screen.Verification) R.string.two_factor else R.string.app_name)) },
@@ -209,16 +294,28 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
             },
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                state.busy?.let { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                if (state.busy != null && state.busy != Action.Prefetch && !state.cachedGallery) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                if (state.busy == Action.DateJump || state.busy == Action.Search) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(requireNotNull(state.busy).title), Modifier.weight(1f))
+                        TextButton(onClick = model::cancelLibraryLookup) { Text(stringResource(R.string.cancel)) }
+                    }
+                }
                 if (state.marked.isNotEmpty()) {
                     state.feedback?.let { Box(Modifier.padding(12.dp)) { FeedbackCard(it) } }
                 }
                 when (state.screen) {
                     Screen.Welcome, Screen.Login, Screen.Verification -> Landing(state, model)
                     Screen.Demo, Screen.Cloud -> Gallery(
-                        state, model, gridState, gridZoom,
+                        state, model, gridState, zoom, entries, originalAspect,
                         onTileBounds = { returnTile = it },
                         onZoom = { target, focus, destination -> changeZoom(target, focus, destination) },
+                        onOpenPeriod = ::openPeriod,
                     )
                 }
             }
@@ -236,7 +333,8 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                 }
             }
             PhotoViewer(
-                state = state, selected = selected, library = model.library, previews = model.previews, darkTheme = darkTheme,
+                state = state, photos = photos, selected = selected, library = model.library, previews = model.previews,
+                darkTheme = darkTheme,
                 onSelect = model::select,
                 onClose = { model.select(null) },
                 returnTarget = returnTile,
@@ -344,7 +442,10 @@ private fun Verify(state: PhotoState, model: PhotoViewModel) {
 }
 
 @Composable
-private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, zoom: GalleryZoom, onGridZoom: (GalleryZoom) -> Unit) {
+private fun LibraryHeader(
+    state: PhotoState, model: PhotoViewModel, zoom: GalleryZoom, originalAspect: Boolean, hideScreenshots: Boolean,
+    onGridZoom: (GalleryZoom) -> Unit, onOriginalAspect: () -> Unit, onHideScreenshots: () -> Unit, onSearch: () -> Unit,
+) {
     var menuOpen by remember { mutableStateOf(false) }
     val count = state.page.photos.size
     val locale = LocalConfiguration.current.locales[0]
@@ -371,8 +472,11 @@ private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, zoom: Galler
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
+            IconButton(onClick = onSearch, enabled = state.busy == null) {
+                Icon(Icons.Filled.Search, stringResource(R.string.library_search))
+            }
             Box {
-                FilledTonalIconButton(onClick = { menuOpen = true }) {
+                FilledTonalIconButton(onClick = { menuOpen = true }, enabled = state.busy == null) {
                     Icon(Icons.Filled.MoreVert, stringResource(R.string.library_options))
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -389,6 +493,19 @@ private fun LibraryHeader(state: PhotoState, model: PhotoViewModel, zoom: Galler
                             },
                         )
                     }
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.library_original_aspect)) },
+                        leadingIcon = { if (originalAspect) Icon(Icons.Filled.Check, contentDescription = null) },
+                        modifier = Modifier.semantics { selected = originalAspect },
+                        onClick = { menuOpen = false; onOriginalAspect() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.library_hide_screenshots)) },
+                        leadingIcon = { if (hideScreenshots) Icon(Icons.Filled.Check, contentDescription = null) },
+                        modifier = Modifier.semantics { selected = hideScreenshots },
+                        onClick = { menuOpen = false; onHideScreenshots() },
+                    )
                     if (state.screen == Screen.Cloud) {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.refresh)) },
@@ -459,14 +576,14 @@ private data class PreviewResult(val image: Bitmap? = null, val failure: Feedbac
 @Composable
 internal fun Preview(
     previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize, description: Boolean = true,
-    zoom: PhotoZoom? = null, smallThumbnail: Boolean = false,
+    zoom: PhotoZoom? = null, smallThumbnail: Boolean = false, originalAspect: Boolean = false, allowLoad: Boolean = true,
 ) {
     var result by remember(previews, library, photo, size, smallThumbnail) {
         val cached = previews.cached(library, photo, size, smallThumbnail)
         mutableStateOf(PreviewResult(cached, loaded = cached != null))
     }
-    LaunchedEffect(previews, library, photo, size, smallThumbnail) {
-        if (result.loaded) return@LaunchedEffect
+    LaunchedEffect(previews, library, photo, size, smallThumbnail, allowLoad) {
+        if (result.loaded || !allowLoad) return@LaunchedEffect
         result = try {
             PreviewResult(previews.load(library, photo, size, smallThumbnail), loaded = true)
         } catch (cancelled: CancellationException) {
@@ -476,13 +593,17 @@ internal fun Preview(
         }
     }
     val bitmap = result.image
+    val alpha = animateFloatAsState(
+        targetValue = if (bitmap == null && size == PreviewSize.Thumbnail) 0f else 1f,
+        animationSpec = tween(120), label = "Thumbnail visibility",
+    )
     val label = if (description) photo.filename ?: stringResource(R.string.unnamed_photo) else null
     when {
         bitmap != null && zoom != null -> ZoomablePhoto(bitmap, label, zoom)
         bitmap != null -> Image(
             bitmap.asImageBitmap(), label,
-            Modifier.fillMaxSize(),
-            contentScale = if (size == PreviewSize.Thumbnail) ContentScale.Crop else ContentScale.Fit,
+            Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha.value },
+            contentScale = if (size == PreviewSize.Thumbnail && !originalAspect) ContentScale.Crop else ContentScale.Fit,
         )
         !result.loaded && size == PreviewSize.Detail -> CircularProgressIndicator(Modifier.size(28.dp))
         result.failure != null && size == PreviewSize.Detail -> FeedbackCard(requireNotNull(result.failure))

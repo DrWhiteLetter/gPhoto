@@ -7,6 +7,8 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Shader
 import com.gphoto.core.Photo
+import com.gphoto.core.DatedPhotoPage
+import com.gphoto.core.PhotoDateRange
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoPage
 import com.gphoto.core.PhotoTrash
@@ -25,19 +27,35 @@ import kotlinx.coroutines.withContext
 
 /** Seeded landscape illustrations. All renditions are generated locally from the same seed. */
 internal class DemoLibrary(private val openVideo: (() -> InputStream)? = null) : PhotoLibrary, PhotoTrash, VideoLibrary {
+    override val pageSize = 9
+
     private var photos = (1..18).map { number ->
         Photo(
             "demo-$number", "gPhoto-%02d.jpg".format(java.util.Locale.ROOT, number), "image/jpeg",
-            metadata = PhotoMetadata(Instant.parse("2026-02-08T12:00:00Z").minus((number - 1L) * 4, ChronoUnit.DAYS), 1800, 1440),
+            metadata = PhotoMetadata(
+                capturedAt = Instant.parse("2026-02-08T12:00:00Z").minus((number - 1L) * 4, ChronoUnit.DAYS),
+                width = 1800, height = 1440, isScreenshot = number == 18,
+            ),
+            previewRevision = "demo-1",
         )
     } + listOfNotNull(openVideo?.let {
-        Photo("demo-video", "gPhoto-Demo.mp4", "video/mp4", isVideo = true, metadata = PhotoMetadata(width = 480, height = 270))
+        Photo(
+            "demo-video", "gPhoto-Demo.mp4", "video/mp4", isVideo = true,
+            metadata = PhotoMetadata(width = 480, height = 270), previewRevision = "demo-1",
+        )
     })
 
-    override suspend fun page(cursor: Long): PhotoPage {
-        val offset = cursor.toInt().coerceIn(0, photos.size)
-        val page = photos.drop(offset).take(9)
+    override suspend fun page(cursor: Long, limit: Int): PhotoPage {
+        require(cursor >= 0 && limit in 1..pageSize)
+        val offset = cursor.coerceAtMost(photos.size.toLong()).toInt()
+        val page = photos.drop(offset).take(limit)
         return PhotoPage(page, (offset + page.size).toLong().takeIf { it < photos.size })
+    }
+
+    override suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? {
+        val index = photos.indexOfFirst { it.metadata.capturedAt in period }
+        if (index < 0) return null
+        return DatedPhotoPage(index.toLong(), page(index.toLong()), photos[index])
     }
 
     override fun canMoveToTrash(photo: Photo) = photos.any { it.id == photo.id }
