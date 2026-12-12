@@ -125,6 +125,12 @@ class PhotoPinchTest {
             step(out = false)
             firstPhoto { it == standard }
             step(out = false)
+            val expanded = awaitNode { node ->
+                node.contentDescription?.toString()?.endsWith(".jpg") == true &&
+                    Rect().also(node::getBoundsInScreen).width() > standard
+            }
+            // A centered pinch can focus an adjacent tile in the incomplete newest row.
+            verticalSwipe(expanded, -context.resources.displayMetrics.heightPixels * 0.23f)
             tap(firstPhoto { it > standard })
             awaitNode { it.contentDescription?.toString() in setOf("Photo info", "Fotoinfo") }
         }
