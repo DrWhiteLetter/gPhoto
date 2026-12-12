@@ -233,7 +233,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
                     Result.failure(failure)
                 }
             }
-            for (row in viewport.photos.chunked(4)) {
+            for (row in viewport.photos.chunked(4).asReversed()) {
                 coroutineScope { row.forEach { photo -> launch { previews.warmThumbnail(cloud, photo) } } }
             }
             mutable.value = state.value.copy(
@@ -419,7 +419,6 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun refresh() = work(Action.Library) {
-        previews.clear()
         mutable.value = state.value.copy(
             page = LibraryPage(), pageStart = 0L, cachedGallery = false, selected = null, marked = emptySet(), dateRequest = null,
         )

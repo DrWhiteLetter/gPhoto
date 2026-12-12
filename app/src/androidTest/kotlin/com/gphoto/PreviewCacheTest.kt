@@ -20,6 +20,44 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PreviewCacheTest {
     @Test
+    fun localThumbnailLoadsWhileAllDownloadSlotsAreBusy() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "thumbnail-network-slots-test-").toFile()
+        val demo = DemoLibrary()
+        val photo = demo.page(0).photos.first()
+        val bytes = requireNotNull(demo.preview(photo, PreviewSize.Thumbnail))
+        val downloadsStarted = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
+                if (calls.incrementAndGet() == 4) downloadsStarted.complete(Unit)
+                finish.await()
+                return bytes
+            }
+        }
+        try {
+            GalleryDiskCache(directory).openCloud("account-a").writeThumbnail(photo, bytes)
+            val disk = GalleryDiskCache(directory).openCloud("account-a")
+            val cache = PreviewCache(persistent = { disk })
+            val pending = List(4) { index ->
+                async { cache.load(library, Photo("pending-$index", null, "image/jpeg"), PreviewSize.Thumbnail) }
+            }
+            try {
+                withTimeout(3_000) { downloadsStarted.await() }
+                assertNotNull(withTimeout(3_000) { cache.load(library, photo, PreviewSize.Thumbnail) })
+                assertEquals(4, calls.get())
+            } finally {
+                finish.complete(Unit)
+                pending.forEach { it.await() }
+                cache.clear()
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun restoredViewportWarmsFromDiskAndOnlyChangedRevisionsFetchAgain() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "thumbnail-restart-test-").toFile()

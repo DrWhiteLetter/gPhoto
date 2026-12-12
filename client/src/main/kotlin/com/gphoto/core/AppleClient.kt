@@ -37,6 +37,8 @@ class AppleClient internal constructor(
     internal class Services(
         val accountId: String, val photos: HttpUrl?, val clientId: String, val photoUploads: HttpUrl?,
     )
+    private data class StoredSession(val version: Int, val cookies: List<String>, val clientId: String)
+    private var lastSavedSession: StoredSession? = null
     private var photoAuthorized = false
     private class Pending(val challenge: TwoFactorChallenge, var selectedPhone: String? = null, var sent: Boolean = false)
     private class Reply(val status: Int, val headers: Headers, val body: String, val phase: ApplePhase) {
@@ -159,7 +161,9 @@ class AppleClient internal constructor(
             expire()
             return@withLock SessionState.ReauthenticationRequired
         }
-        cookies.restore(serialized.map { it.asString })
+        val savedCookies = serialized.map { it.asString }
+        cookies.restore(savedCookies)
+        lastSavedSession = StoredSession(1, savedCookies, clientId)
         try {
             acceptServices(request(endpoints.setup, "/validate", "POST").objectBody(), clientId)
             SessionState.Restored
@@ -544,8 +548,12 @@ class AppleClient internal constructor(
         null
     }
 
-    private fun saveSession(current: Services) =
-        store.save(gson.toJson(mapOf("version" to 1, "cookies" to cookies.snapshot(), "clientId" to current.clientId)))
+    private fun saveSession(current: Services) {
+        val session = StoredSession(1, cookies.snapshot(), current.clientId)
+        if (session == lastSavedSession) return
+        store.save(gson.toJson(session))
+        lastSavedSession = session
+    }
 
     private fun expire() {
         try {
@@ -567,6 +575,7 @@ class AppleClient internal constructor(
         cookies.clear()
         authHeaders.clear()
         services = null
+        lastSavedSession = null
         pending = null
         photoAuthorized = false
     }
@@ -620,12 +629,21 @@ class AppleClient internal constructor(
 
 private class SessionCookies : CookieJar {
     private val cookies = mutableListOf<Cookie>()
+    private var cachedSnapshot: List<String>? = null
+    private var nextExpiry = Long.MAX_VALUE
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        val now = System.currentTimeMillis()
         for (cookie in cookies) {
-            this.cookies.removeAll { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
-            if (cookie.expiresAt > System.currentTimeMillis()) this.cookies.add(cookie)
+            val index = this.cookies.indexOfFirst { it.name == cookie.name && it.domain == cookie.domain && it.path == cookie.path }
+            val expired = cookie.expiresAt <= now
+            if (index >= 0) {
+                if (!expired && this.cookies[index] == cookie) continue
+                this.cookies.removeAt(index)
+            } else if (expired) continue
+            if (!expired) this.cookies.add(cookie)
+            cachedSnapshot = null
         }
     }
 
@@ -634,8 +652,13 @@ private class SessionCookies : CookieJar {
         cookies.filter { it.expiresAt > System.currentTimeMillis() && it.matches(url) }
 
     @Synchronized
-    fun snapshot(): List<String> = cookies.filter { it.expiresAt > System.currentTimeMillis() }
-        .map { "https://${it.domain}\n$it" }
+    fun snapshot(): List<String> {
+        val now = System.currentTimeMillis()
+        if (now < nextExpiry) cachedSnapshot?.let { return it }
+        cookies.removeAll { it.expiresAt <= now }
+        nextExpiry = cookies.minOfOrNull { it.expiresAt } ?: Long.MAX_VALUE
+        return cookies.map { "https://${it.domain}\n$it" }.also { cachedSnapshot = it }
+    }
 
     @Synchronized
     fun restore(serialized: List<String>) {
@@ -650,5 +673,9 @@ private class SessionCookies : CookieJar {
     }
 
     @Synchronized
-    fun clear() = cookies.clear()
+    fun clear() {
+        cookies.clear()
+        cachedSnapshot = null
+        nextExpiry = Long.MAX_VALUE
+    }
 }

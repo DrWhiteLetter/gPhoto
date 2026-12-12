@@ -21,6 +21,30 @@ import okhttp3.mockwebserver.SocketPolicy
 
 class AppleProtocolTest {
     @Test
+    fun `photo pages only persist the session when cookies change`() = runBlocking {
+        MockWebServer().use { server ->
+            val store = MemoryStore()
+            val library = server.restoredLibrary(store)
+            assertEquals(0, store.saves)
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(server.records("alpha").addHeader("Set-Cookie", "fixture=alpha; Path=/"))
+            server.enqueue(server.records("beta").addHeader("Set-Cookie", "fixture=alpha; Path=/"))
+            server.enqueue(server.records("gamma"))
+            server.enqueue(server.records("delta").addHeader("Set-Cookie", "fixture=; Max-Age=0; Path=/"))
+
+            var cursor = 0L
+            for (expectedWrites in listOf(1, 1, 1, 2)) {
+                cursor = assertNotNull(library.page(cursor).nextCursor)
+                assertEquals(expectedWrites, store.saves)
+            }
+            assertFalse(store.blob.orEmpty().contains("fixture=alpha"))
+            server.recorded()
+            assertNull(server.recorded().getHeader("Cookie"))
+            repeat(3) { assertEquals("fixture=alpha", server.recorded().getHeader("Cookie")) }
+        }
+    }
+
+    @Test
     fun `date jump requests only the matching full page in either index order`() = runBlocking {
         val base = Instant.parse("2000-01-01T00:00:00Z")
         val count = 4_096
@@ -739,8 +763,13 @@ class AppleProtocolTest {
 
     private class MemoryStore : SessionStore {
         var blob: String? = null
+        var saves = 0
+            private set
         override fun load() = blob
-        override fun save(session: String) { blob = session }
+        override fun save(session: String) {
+            blob = session
+            saves++
+        }
         override fun clear() { blob = null }
     }
 

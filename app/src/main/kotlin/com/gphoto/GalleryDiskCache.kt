@@ -39,7 +39,7 @@ internal class GalleryDiskCache(directory: File) {
         private val snapshot = AtomicFile(File(directory, "viewport.json"))
         private var valid = true
         private var diskBytes = 0L
-        private val entries by lazy {
+        private val entries = lazy {
             LinkedHashMap<String, Long>(16, 0.75f, true).apply {
                 thumbnails.listFiles().orEmpty().filter { it.isFile }.sortedBy(File::lastModified).forEach { file ->
                     val bytes = file.length()
@@ -61,7 +61,9 @@ internal class GalleryDiskCache(directory: File) {
             if (!file.isFile || file.length() !in 1..MAX_BYTES.toLong()) return null
             return try {
                 file.readBytes().also {
-                    if (entries[name] != null) file.setLastModified(System.currentTimeMillis())
+                    if (entries.isInitialized()) entries.value[name]
+                    val now = System.currentTimeMillis()
+                    if (now - file.lastModified() >= TOUCH_INTERVAL_MS) file.setLastModified(now)
                 }
             } catch (_: IOException) {
                 null
@@ -72,7 +74,7 @@ internal class GalleryDiskCache(directory: File) {
         fun writeThumbnail(photo: Photo, bytes: ByteArray) {
             if (!valid || bytes.size !in 1..MAX_BYTES) return
             val name = thumbnailName(photo) ?: return
-            val index = entries
+            val index = entries.value
             if (!thumbnails.isDirectory && !thumbnails.mkdirs()) return
             val file = File(thumbnails, name)
             val temp = try {
@@ -103,7 +105,7 @@ internal class GalleryDiskCache(directory: File) {
             if (!valid) return
             thumbnailName(photo)?.let { name ->
                 File(thumbnails, name).delete()
-                diskBytes -= entries.remove(name) ?: 0L
+                if (entries.isInitialized()) diskBytes -= entries.value.remove(name) ?: 0L
             }
         }
 
@@ -111,9 +113,10 @@ internal class GalleryDiskCache(directory: File) {
         fun removePhoto(photo: Photo) {
             if (!valid) return
             val prefix = digest(photo.id) + "-"
-            for (name in entries.keys.filter { it.startsWith(prefix) }) {
+            val index = entries.value
+            for (name in index.keys.filter { it.startsWith(prefix) }) {
                 File(thumbnails, name).delete()
-                diskBytes -= entries.remove(name) ?: 0L
+                diskBytes -= index.remove(name) ?: 0L
             }
             snapshot.delete()
         }
@@ -181,9 +184,19 @@ internal class GalleryDiskCache(directory: File) {
         private const val MAX_SNAPSHOT_BYTES = 128 * 1024
         private const val MAX_ENTRIES = 2_500
         private const val DISK_LIMIT = 128L * 1024 * 1024
+        private const val TOUCH_INTERVAL_MS = 60_000
+        private const val HEX_DIGITS = "0123456789abcdef"
 
-        private fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
-            .digest(value.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+        private fun digest(value: String): String {
+            val bytes = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+            return buildString(bytes.size * 2) {
+                for (byte in bytes) {
+                    val value = byte.toInt() and 0xff
+                    append(HEX_DIGITS[value ushr 4])
+                    append(HEX_DIGITS[value and 0x0f])
+                }
+            }
+        }
 
         private fun writePhoto(photo: Photo) = JSONObject()
             .put("id", photo.id).put("filename", photo.filename).put("mime", photo.mimeType)

@@ -61,7 +61,8 @@ internal class PreviewCache(
     private val details = Pool(previewBudget() / 3, previewBudget() / 3)
     private val lock = Any()
     private val flights = mutableMapOf<Key, Flight>()
-    private val loadSlots = Semaphore(4)
+    private val downloadSlots = Semaphore(4)
+    private val decodeSlots = Semaphore(4)
     private val posterSlot = Semaphore(1)
     private data class DiskEntry(val file: File, val bytes: Long)
 
@@ -95,7 +96,7 @@ internal class PreviewCache(
                 val entry = Flight()
                 entry.task = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     try {
-                        Result.success(loadSlots.withPermit { fetch(key, photo, pool, entry, account) })
+                        Result.success(fetch(key, photo, pool, entry, account))
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
@@ -184,17 +185,20 @@ internal class PreviewCache(
                 if (diskEntries[sourceKey] === diskEntry) forgetDiskEntry(sourceKey) else null
             }?.delete()
         }
-        val bytes = if (localBitmap != null) localBytes else try {
-            library.preview(photo, size)
-        } catch (failure: AppleFailure) {
-            if (!photo.isVideo || failure.phase != ApplePhase.Media) throw failure
-            null
-        }
-        val bitmap = localBitmap ?: if (bytes != null) {
-            decodePreview(bytes, limit)
-        } else if (photo.isVideo && library is VideoLibrary && cacheDir != null) {
+        val fetched = if (localBitmap == null) downloadSlots.withPermit {
+            val bytes = try {
+                library.preview(photo, size)
+            } catch (failure: AppleFailure) {
+                if (!photo.isVideo || failure.phase != ApplePhase.Media) throw failure
+                null
+            }
+            bytes?.let { it to decodePreview(it, limit) }
+        } else null
+        val bytes = if (localBitmap != null) localBytes else fetched?.first
+        val poster = if (localBitmap == null && fetched == null && photo.isVideo && library is VideoLibrary && cacheDir != null) {
             posterSlot.withPermit { loadPoster(library, photo, limit, cacheDir) }
         } else null
+        val bitmap = localBitmap ?: fetched?.second ?: poster
         currentCoroutineContext().ensureActive()
         if (bitmap == null) return null
 
@@ -290,7 +294,7 @@ internal class PreviewCache(
     }
 
     private suspend fun decodePreview(bytes: ByteArray, limit: Int): Bitmap? =
-        withContext(Dispatchers.Default) { decode(bytes, limit) }
+        decodeSlots.withPermit { withContext(Dispatchers.Default) { decode(bytes, limit) } }
 
     private suspend fun loadPoster(library: VideoLibrary, photo: Photo, limit: Int, directory: File): Bitmap? {
         val clip = File.createTempFile("gphoto-poster-", ".mp4", directory)
