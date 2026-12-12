@@ -4,7 +4,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
+import com.gphoto.core.PhotoThumbnail
 import com.gphoto.core.PreviewSize
+import com.gphoto.core.SizedPhotoThumbnails
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
@@ -19,6 +21,57 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PreviewCacheTest {
+    @Test
+    fun preheatedThumbnailsAreReusedAtTheSameAndSmallerSizeAfterRestart() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "sized-preview-test-").toFile()
+        val demo = DemoLibrary()
+        val photo = demo.page(0).photos.first()
+        val bytes = requireNotNull(demo.preview(photo, PreviewSize.Thumbnail))
+        val requests = mutableListOf<Int>()
+        val library = object : PhotoLibrary by demo, SizedPhotoThumbnails {
+            override suspend fun thumbnail(photo: Photo, longestEdge: Int): PhotoThumbnail {
+                requests += longestEdge
+                return PhotoThumbnail(bytes, scaledToRequest = true)
+            }
+        }
+        try {
+            val disk = GalleryDiskCache(directory)
+            val cache = PreviewCache(persistent = { disk.demo })
+            cache.preheat(library, listOf(ThumbnailRequest(photo, ThumbnailSize.Small)))
+            val warmed = requireNotNull(cache.cached(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Small))
+            assertEquals(192, maxOf(warmed.width, warmed.height))
+            assertSame(warmed, cache.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Small))
+
+            val restarted = PreviewCache(persistent = { disk.demo })
+            val compact = requireNotNull(restarted.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Compact))
+            assertEquals(96, maxOf(compact.width, compact.height))
+            assertEquals(listOf(192), requests)
+
+            val large = requireNotNull(restarted.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Large))
+            assertTrue(large.width > warmed.width)
+            assertEquals(listOf(192, 480), requests)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun galleryLookaheadSelectsTwoRowsInScrollDirectionAndSkipsVideos() {
+        val entries = (0..20).map { index ->
+            GalleryEntry.Media(Photo(index.toString(), null, "image/jpeg", isVideo = index == 11))
+        }
+        val next = galleryLookahead(entries, 6, 10, 3, backwards = false, tileWidth = 133, originalAspect = false)
+        assertEquals((12..17).map(Int::toString), next.map { it.photo.id })
+        assertTrue(next.all { it.size == ThumbnailSize.Small })
+        val previous = galleryLookahead(entries, 6, 10, 3, backwards = true, tileWidth = 90, originalAspect = false)
+        assertEquals((5 downTo 0).map(Int::toString), previous.map { it.photo.id })
+        assertTrue(previous.all { it.size == ThumbnailSize.Compact })
+        val top = galleryLookahead(entries, 0, 3, 10, backwards = true, tileWidth = 90, originalAspect = false)
+        assertEquals("4", top.first().photo.id)
+        assertEquals(12, top.size)
+    }
+
     @Test
     fun localThumbnailLoadsWhileAllDownloadSlotsAreBusy() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -126,8 +179,8 @@ class PreviewCacheTest {
         }
         val cache = PreviewCache()
 
-        val overview = requireNotNull(cache.load(library, photo, PreviewSize.Thumbnail, smallThumbnail = true))
-        assertSame(overview, cache.cached(library, photo, PreviewSize.Thumbnail, smallThumbnail = true))
+        val overview = requireNotNull(cache.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Compact))
+        assertSame(overview, cache.cached(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Compact))
         val thumbnail = requireNotNull(cache.load(library, photo, PreviewSize.Thumbnail))
         assertTrue(thumbnail.width > overview.width)
         assertSame(thumbnail, cache.cached(library, photo, PreviewSize.Thumbnail))

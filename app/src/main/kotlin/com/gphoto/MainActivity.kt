@@ -645,20 +645,22 @@ private data class PreviewResult(val image: Bitmap? = null, val failure: Feedbac
 @Composable
 internal fun Preview(
     previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize, description: Boolean = true,
-    zoom: PhotoZoom? = null, smallThumbnail: Boolean = false, originalAspect: Boolean = false, allowLoad: Boolean = true,
+    zoom: PhotoZoom? = null, thumbnail: ThumbnailSize = ThumbnailSize.Standard,
+    originalAspect: Boolean = false, allowLoad: Boolean = true,
 ) {
-    var result by remember(previews, library, photo, size, smallThumbnail) {
-        val cached = previews.cached(library, photo, size, smallThumbnail)
-        mutableStateOf(PreviewResult(cached, loaded = cached != null))
+    var result by remember(previews, library, photo, size, thumbnail) {
+        val cached = previews.cached(library, photo, size, thumbnail)
+        val available = cached ?: previews.cachedThumbnail(library, photo).takeIf { size == PreviewSize.Thumbnail }
+        mutableStateOf(PreviewResult(available, loaded = cached != null))
     }
-    LaunchedEffect(previews, library, photo, size, smallThumbnail, allowLoad) {
+    LaunchedEffect(previews, library, photo, size, thumbnail, allowLoad) {
         if (result.loaded || !allowLoad) return@LaunchedEffect
         result = try {
-            PreviewResult(previews.load(library, photo, size, smallThumbnail), loaded = true)
+            PreviewResult(previews.load(library, photo, size, thumbnail) ?: result.image, loaded = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            PreviewResult(failure = Feedback(Action.Preview, failure), loaded = true)
+            PreviewResult(result.image, failure = Feedback(Action.Preview, failure), loaded = true)
         }
     }
     val bitmap = result.image
@@ -676,7 +678,8 @@ internal fun Preview(
         )
         !result.loaded && size == PreviewSize.Detail -> CircularProgressIndicator(Modifier.size(28.dp))
         result.failure != null && size == PreviewSize.Detail -> FeedbackCard(requireNotNull(result.failure))
-        result.loaded && !photo.isVideo && !smallThumbnail -> Text(stringResource(R.string.no_preview), Modifier.padding(8.dp), style = MaterialTheme.typography.labelMedium)
+        result.loaded && !photo.isVideo && thumbnail >= ThumbnailSize.Standard ->
+            Text(stringResource(R.string.no_preview), Modifier.padding(8.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
 

@@ -45,6 +45,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -63,6 +64,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 internal enum class GalleryZoom(val tileWidth: Int, val title: Int, val datePattern: String? = null) {
     Large(116, R.string.library_large_tiles),
@@ -82,6 +84,29 @@ internal fun Photo.galleryAspectRatio(): Float {
     val width = metadata.width?.takeIf { it > 0 } ?: return 1f
     val height = metadata.height?.takeIf { it > 0 } ?: return 1f
     return (width.toFloat() / height).coerceIn(0.2f, 5f)
+}
+
+private fun Photo.galleryThumbnail(tileWidth: Int, keepAspect: Boolean): ThumbnailSize {
+    val aspect = galleryAspectRatio()
+    val factor = if (keepAspect) maxOf(1f, 1f / aspect) else maxOf(aspect, 1f / aspect)
+    return ThumbnailSize.forEdge((tileWidth * factor).roundToInt())
+}
+
+internal fun galleryLookahead(
+    entries: List<GalleryEntry>, first: Int, last: Int, columns: Int, backwards: Boolean,
+    tileWidth: Int, originalAspect: Boolean,
+): List<ThumbnailRequest> {
+    fun requests(indices: IntProgression) = indices.asSequence()
+        .mapNotNull { (entries[it] as? GalleryEntry.Media)?.photo }
+        .filterNot(Photo::isVideo)
+        .take(minOf(columns * 2, 12))
+        .map { ThumbnailRequest(it, it.galleryThumbnail(tileWidth, originalAspect)) }
+        .toList()
+    if (backwards) {
+        val previous = requests((first.coerceAtMost(entries.size) - 1) downTo 0)
+        if (previous.isNotEmpty()) return previous
+    }
+    return requests((last + 1).coerceAtLeast(0) until entries.size)
 }
 
 internal sealed interface GalleryEntry {
@@ -301,12 +326,44 @@ internal fun Gallery(
     }
     val gap = if (zoom.isOverview) 1.dp else 3.dp
     val background = MaterialTheme.colorScheme.background
-    Box(
+    BoxWithConstraints(
         Modifier.fillMaxSize().clipToBounds()
             .then(if (state.search == null) Modifier.galleryPinch(
                 { onTransform(it) }, { current, finished -> onEnd(current, finished) },
             ) else Modifier),
     ) {
+        val density = LocalDensity.current
+        val gapPixels = with(density) { gap.roundToPx() }
+        val available = (constraints.maxWidth - 2 * gapPixels).coerceAtLeast(1)
+        val minTile = with(density) { zoom.tileWidth.dp.roundToPx() }.coerceAtLeast(1)
+        val columns = ((available + gapPixels) / (minTile + gapPixels)).coerceAtLeast(1)
+        val tileWidth = ((available + gapPixels) / columns - gapPixels).coerceAtLeast(1)
+        val source = model.library
+        LaunchedEffect(gridState, model, source, years, columns, tileWidth, originalAspect) {
+            if (years) return@LaunchedEffect
+            snapshotFlow {
+                val current = latestState
+                val layout = gridState.layoutInfo
+                val visible = layout.visibleItemsInfo
+                if (current.cachedGallery || !current.canBrowse || current.selected != null ||
+                    current.marked.isNotEmpty() || visible.isEmpty() ||
+                    layout.totalItemsCount != latestEntries.size + current.gridLeadingItems + 1
+                ) {
+                    emptyList()
+                } else {
+                    galleryLookahead(
+                        latestEntries, visible.first().index - current.gridLeadingItems,
+                        visible.last().index - current.gridLeadingItems, columns,
+                        gridState.lastScrolledBackward, tileWidth, originalAspect,
+                    )
+                }
+            }.collectLatest { requests ->
+                if (requests.isNotEmpty()) {
+                    delay(120)
+                    model.previews.preheat(source, requests)
+                }
+            }
+        }
         LazyVerticalGrid(
             modifier = Modifier.fillMaxSize().drawWithContent {
                 val previous = outgoing
@@ -380,6 +437,7 @@ internal fun Gallery(
                     }
                     is GalleryEntry.Media -> GalleryTile(
                         entry.photo, state, model, zoom, originalAspect,
+                        thumbnail = entry.photo.galleryThumbnail(tileWidth, originalAspect),
                         loadPreview = !state.cachedGallery && entry.key in visibleKeys.value,
                         returnBounds = onTileBounds.takeIf { entry.key == selectedKey },
                     )
@@ -477,6 +535,7 @@ private fun GalleryDateLabel(label: String, enabled: Boolean, onClick: () -> Uni
 private fun GalleryTile(
     photo: Photo, state: PhotoState, model: PhotoViewModel, zoom: GalleryZoom,
     originalAspect: Boolean,
+    thumbnail: ThumbnailSize,
     loadPreview: Boolean,
     returnBounds: ((Rect) -> Unit)?,
 ) {
@@ -505,7 +564,7 @@ private fun GalleryTile(
     ) {
         Preview(
             model.previews, model.library, photo, PreviewSize.Thumbnail,
-            smallThumbnail = zoom.isOverview, originalAspect = originalAspect, allowLoad = loadPreview,
+            thumbnail = thumbnail, originalAspect = originalAspect, allowLoad = loadPreview,
         )
         if (photo.isVideo) {
             if (zoom.isOverview) {

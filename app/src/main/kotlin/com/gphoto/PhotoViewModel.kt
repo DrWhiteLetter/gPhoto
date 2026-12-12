@@ -450,6 +450,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun refresh() = work(Action.Library) {
+        if (state.value.screen == Screen.Cloud) cloud.invalidateDateIndex()
         mutable.value = state.value.copy(
             page = LibraryPage(), pageStart = 0L, cachedGallery = false, selected = null, marked = emptySet(),
             dateRequest = null, years = YearOverview(),
@@ -580,6 +581,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
                 feedback = Feedback(Action.Upload, failure)
                 throw failure
             } finally {
+                if (uploaded > 0) resetYearOverview()
                 if (incoming.value != null) {
                     incoming.value = IncomingPhotos.Result(uploaded, duplicates, skipped, batch.size, issue, feedback)
                 }
@@ -613,6 +615,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
                         page = if (resetWindow) LibraryPage() else page.remove(photo.id),
                         pageStart = if (resetWindow) 0 else pageStart,
                         search = search?.let { it.copy(results = it.results.remove(photo.id)) },
+                        years = YearOverview(),
                         selected = null,
                         marked = marked - photo.id,
                     )

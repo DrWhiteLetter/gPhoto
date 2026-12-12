@@ -59,7 +59,8 @@ class AppleClient internal constructor(
     private var frame = ""
     private var pending: Pending? = null
     @Volatile private var services: Services? = null
-    internal val photoAccountId: String? get() = services?.takeIf { it.photos != null }?.accountId
+    internal val photoSession: Services? get() = services?.takeIf { it.photos != null }
+    internal val photoAccountId: String? get() = photoSession?.accountId
 
     override suspend fun login(username: String, password: CharArray): TwoFactorChallenge? = try {
         mutex.withLock {
@@ -291,9 +292,18 @@ class AppleClient internal constructor(
 
     internal suspend fun lookupMedia(session: Services, query: Map<String, Any>): JsonObject = withPhotoService(expectedSession = session) {
         if (!photoAuthorized) throw AppleFailure(FailureReason.ApprovalRequired, phase = ApplePhase.Approval)
+        lookupPhotoRecords(session, query)
+    }
+
+    internal suspend fun lookupPhotoMetadata(session: Services, query: Map<String, Any>): JsonObject =
+        withPhotoService(expectedSession = session) {
+            ensurePhotoAuthorization(it)
+            lookupPhotoRecords(it, query).also { saveSession(session) }
+        }
+
+    private suspend fun lookupPhotoRecords(session: Services, query: Map<String, Any>): JsonObject =
         request(requireNotNull(session.photos), PHOTO_LOOKUP, "POST", query,
             session.parameters() + ("remapEnums" to "true"), photos = true).objectBody()
-    }
 
     internal suspend fun updatePhoto(session: Services, mutation: Map<String, Any>): JsonObject = withPhotoService { current ->
         if (session !== current) throw AppleFailure(FailureReason.TrashRejected, phase = ApplePhase.Trash)

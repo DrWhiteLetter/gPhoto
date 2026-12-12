@@ -139,7 +139,7 @@ internal fun PhotoViewer(
         if (drag == 0f) return
         if (returnBitmap == null) {
             val bitmap = previews.cached(library, photo, PreviewSize.Detail)
-                ?: previews.cached(library, photo, PreviewSize.Thumbnail)
+                ?: previews.cachedThumbnail(library, photo)
                 ?: return
             val area = viewport ?: return
             if (area.width <= 0f || area.height <= 0f) return

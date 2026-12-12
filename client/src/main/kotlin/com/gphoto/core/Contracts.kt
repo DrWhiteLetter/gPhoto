@@ -85,6 +85,12 @@ interface PhotoAccess {
 
 enum class PreviewSize { Thumbnail, Detail }
 
+interface SizedPhotoThumbnails {
+    suspend fun thumbnail(photo: Photo, longestEdge: Int): PhotoThumbnail?
+}
+
+data class PhotoThumbnail(val bytes: ByteArray, val scaledToRequest: Boolean = false)
+
 data class PhotoMetadata(
     val capturedAt: Instant? = null,
     val width: Int? = null,

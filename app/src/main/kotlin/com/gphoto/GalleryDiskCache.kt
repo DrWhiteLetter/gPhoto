@@ -54,9 +54,9 @@ internal class GalleryDiskCache(directory: File) {
         }
 
         @Synchronized
-        fun readThumbnail(photo: Photo): ByteArray? {
+        fun readThumbnail(photo: Photo, size: ThumbnailSize? = null): ByteArray? {
             if (!valid) return null
-            val name = thumbnailName(photo) ?: return null
+            val name = thumbnailName(photo, size) ?: return null
             val file = File(thumbnails, name)
             if (!file.isFile || file.length() !in 1..MAX_BYTES.toLong()) return null
             return try {
@@ -71,9 +71,9 @@ internal class GalleryDiskCache(directory: File) {
         }
 
         @Synchronized
-        fun writeThumbnail(photo: Photo, bytes: ByteArray) {
+        fun writeThumbnail(photo: Photo, bytes: ByteArray, size: ThumbnailSize? = null) {
             if (!valid || bytes.size !in 1..MAX_BYTES) return
-            val name = thumbnailName(photo) ?: return
+            val name = thumbnailName(photo, size) ?: return
             val index = entries.value
             if (!thumbnails.isDirectory && !thumbnails.mkdirs()) return
             val file = File(thumbnails, name)
@@ -101,9 +101,9 @@ internal class GalleryDiskCache(directory: File) {
         }
 
         @Synchronized
-        fun removeThumbnail(photo: Photo) {
+        fun removeThumbnail(photo: Photo, size: ThumbnailSize? = null) {
             if (!valid) return
-            thumbnailName(photo)?.let { name ->
+            thumbnailName(photo, size)?.let { name ->
                 File(thumbnails, name).delete()
                 if (entries.isInitialized()) diskBytes -= entries.value.remove(name) ?: 0L
             }
@@ -174,8 +174,11 @@ internal class GalleryDiskCache(directory: File) {
             directory.deleteRecursively()
         }
 
-        private fun thumbnailName(photo: Photo): String? =
-            photo.previewRevision?.let { "${digest(photo.id)}-${digest(it)}.thumb" }
+        private fun thumbnailName(photo: Photo, size: ThumbnailSize?): String? =
+            photo.previewRevision?.let {
+                val suffix = size?.let { variant -> "-p${variant.pixels}" }.orEmpty()
+                "${digest(photo.id)}-${digest(it)}$suffix.thumb"
+            }
     }
 
     companion object {

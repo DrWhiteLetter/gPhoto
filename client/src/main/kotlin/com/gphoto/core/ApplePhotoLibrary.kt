@@ -13,13 +13,24 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.ResponseBody
 
-class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAccess, PhotoTrash, VideoLibrary, PhotoUpload {
+class ApplePhotoLibrary(private val client: AppleClient) :
+    PhotoLibrary, PhotoAccess, PhotoTrash, VideoLibrary, PhotoUpload, SizedPhotoThumbnails {
     override val pageSize = 30
     val cacheAccountId get() = client.photoAccountId
 
+    private data class CachedDateIndex(
+        val session: AppleClient.Services, val loadedAtNanos: Long, val index: PhotoDateIndex?,
+    )
+
+    private val dateIndexLock = Mutex()
+    private var cachedDateIndex: CachedDateIndex? = null
+
     suspend fun checkPhotoAccess() = client.checkPhotoAccess()
 
-    override suspend fun uploadJpeg(file: File, filename: String) = client.uploadJpeg(file, filename)
+    override suspend fun uploadJpeg(file: File, filename: String): UploadReceipt =
+        client.uploadJpeg(file, filename).also { if (it == UploadReceipt.Accepted) invalidateDateIndex() }
+
+    suspend fun invalidateDateIndex() = dateIndexLock.withLock { cachedDateIndex = null }
 
     override suspend fun requestPhotoAccess() = client.requestPhotoAccess()
 
@@ -52,6 +63,16 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
     }
 
     override suspend fun findDate(period: PhotoDateRange): DatedPhotoPage? {
+        val hint = dateIndex()?.hint(period)
+        if (hint != null) {
+            try {
+                findDateAtHint(period, hint)?.let { return it.page }
+            } catch (failure: AppleFailure) {
+                if (failure.reason != FailureReason.InvalidResponse) throw failure
+            } catch (_: DateIndexUnavailable) {
+                // A stale distribution can disagree with the live ranked listing.
+            }
+        }
         try {
             val count = photoCount()
             if (count != null && count > 0) {
@@ -71,6 +92,7 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
     }
 
     override suspend fun yearSpan(zone: ZoneId): PhotoYearSpan? {
+        dateIndex()?.yearSpan(zone)?.let { return it }
         try {
             val count = photoCount()?.takeIf { it > 0 } ?: return null
             val span = minOf(count, YEAR_EDGE_SAMPLE.toLong()).toInt()
@@ -83,6 +105,56 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
             if (failure.reason != FailureReason.InvalidResponse) throw failure
             return null
         }
+    }
+
+    private suspend fun dateIndex(): PhotoDateIndex? = dateIndexLock.withLock {
+        val session = client.photoSession ?: return@withLock null
+        val cached = cachedDateIndex
+        if (cached != null && cached.session === session) {
+            val ttl = if (cached.index == null) MISSING_DATE_INDEX_TTL_NANOS else DATE_INDEX_TTL_NANOS
+            if (System.nanoTime() - cached.loadedAtNanos < ttl) return@withLock cached.index
+        }
+        val index = try {
+            val response = client.lookupPhotoMetadata(session, mapOf(
+                "zoneID" to PRIMARY_ZONE,
+                "records" to listOf(mapOf("recordName" to DATE_INDEX_RECORD)),
+            ))
+            val record = records(response).firstOrNull {
+                it.string("recordName") == DATE_INDEX_RECORD && it.string("recordType") == "CPLLibraryInfo"
+            }
+            (record?.value("cplAssetDistribution") as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)
+                ?.asString?.let(PhotoDateIndex::decode)
+        } catch (failure: AppleFailure) {
+            if (failure.reason != FailureReason.InvalidResponse) throw failure
+            null
+        }
+        cachedDateIndex = CachedDateIndex(session, System.nanoTime(), index)
+        index
+    }
+
+    private data class VerifiedDate(val page: DatedPhotoPage?)
+
+    private suspend fun findDateAtHint(period: PhotoDateRange, hint: PhotoDateIndex.RankHint): VerifiedDate? {
+        // Check the previous rank in the same page. An edited library may have shifted the index.
+        val start = (hint.firstRank - 1).coerceAtLeast(0)
+        val page = page(start)
+        val firstDate = page.photos.firstOrNull()?.metadata?.capturedAt
+        if (start > 0 && (firstDate == null || firstDate >= period.start)) return null
+        val dated = page.photos.mapIndexedNotNull { index, photo ->
+            photo.metadata.capturedAt?.let { RankedDate(start + index, it) }
+        }
+        if (!dated.zipWithNext().all { (left, right) -> left.date <= right.date }) return null
+        page.photos.firstOrNull { it.metadata.capturedAt in period }?.let {
+            return VerifiedDate(DatedPhotoPage(start, page, it))
+        }
+
+        // The requested date can lie deep inside a bucket. Refine within that bucket.
+        val left = dated.lastOrNull() ?: return null
+        if (left.date >= period.endExclusive) return VerifiedDate(null)
+        if (left.rank >= hint.checkThroughRank) return null
+        val right = dateAt(hint.checkThroughRank) ?: return null
+        if (right.date < period.start) return null
+        return VerifiedDate(findRankedDate(period, left, right))
     }
 
     private data class RankedDate(val rank: Long, val date: Instant)
@@ -190,14 +262,33 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         ) {
             throw AppleFailure(FailureReason.TrashUnconfirmed, phase = ApplePhase.Trash)
         }
+        invalidateDateIndex()
     }
 
     override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray? = readRendition(
         photo, { if (size == PreviewSize.Thumbnail) it.thumbnails else it.details },
-    ) { body, _ ->
+    ) { body, _ -> readPreviewBytes(body) }
+
+    override suspend fun thumbnail(photo: Photo, longestEdge: Int): PhotoThumbnail? {
+        require(longestEdge > 0)
+        return readRendition(photo, { renditions ->
+            val scaled = renditions.scaledThumbnail?.takeIf { longestEdge <= MAX_SCALED_THUMBNAIL }
+                ?.replace("\${f}", "public.jpeg")?.replace("\${m}", longestEdge.toString())
+                ?.let { MediaResource(it, null, scaledThumbnail = true) }
+            listOfNotNull(scaled) + renditions.thumbnails
+        }) { body, resource ->
+            val bytes = readPreviewBytes(body)
+            if (resource.scaledThumbnail && (bytes.size < 2 || bytes[0] != 0xff.toByte() || bytes[1] != 0xd8.toByte())) {
+                invalidResponse()
+            }
+            PhotoThumbnail(bytes, resource.scaledThumbnail)
+        }
+    }
+
+    private fun readPreviewBytes(body: ResponseBody): ByteArray {
         val source = body.source()
         if (source.request(12L * 1024 * 1024 + 1)) invalidResponse()
-        source.readByteArray()
+        return source.readByteArray()
     }
 
     override suspend fun video(photo: Photo, purpose: VideoPurpose, destination: OutputStream): Boolean {
@@ -253,8 +344,8 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
             try {
                 return client.readMedia(session, resource.url) { read(it, resource) }
             } catch (failure: AppleFailure) {
-                if (!failure.expiredLink) throw failure
-                expired = failure
+                if (failure.expiredLink) expired = failure
+                else if (!resource.scaledThumbnail || failure.reason != FailureReason.InvalidResponse) throw failure
             }
         }
         expired?.let { throw it }
@@ -368,6 +459,12 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
         val large = resource("resJPEGLargeRes")
         return Renditions(
             thumbnails = listOfNotNull(thumbnail, medium, large),
+            scaledThumbnail = listOf(asset, master).firstNotNullOfOrNull { record ->
+                val fields = record["pluginFields"] as? JsonObject
+                val field = "dynamic_resJPEGThumbResScaledTemplate"
+                (fields?.string(field) ?: (fields?.get(field) as? JsonObject)?.string("value"))
+                    ?.takeIf { "\${f}" in it && "\${m}" in it }
+            },
             details = listOfNotNull(medium, large, thumbnail),
             original = resource("resOriginalRes", master, asset),
             smallVideo = resource("resVidSmallRes"),
@@ -394,8 +491,12 @@ class ApplePhotoLibrary(private val client: AppleClient) : PhotoLibrary, PhotoAc
     private class DateIndexUnavailable : Exception()
 
     private companion object {
+        const val DATE_INDEX_RECORD = "PrimarySync-0000-CI-CPLAssetByAssetDateWithoutHiddenOrDeleted"
+        const val DATE_INDEX_TTL_NANOS = 5L * 60 * 1_000_000_000
+        const val MISSING_DATE_INDEX_TTL_NANOS = 60L * 1_000_000_000
         const val YEAR_EDGE_SAMPLE = 8
         const val SCREENSHOT_SUBTYPE = 3
+        const val MAX_SCALED_THUMBNAIL = 480
         val PHOTO_KEYS = listOf(
             "masterRef", "recordChangeTag", "filenameEnc", "itemType", "isDeleted", "resOriginalRes",
             "resOriginalFileType", "resOriginalWidth", "resOriginalHeight", "assetDate", "assetSubtypeV2", "resJPEGThumbRes",
@@ -422,6 +523,7 @@ internal class MediaSources(
 
 internal class Renditions(
     val thumbnails: List<MediaResource>,
+    val scaledThumbnail: String?,
     val details: List<MediaResource>,
     val original: MediaResource?,
     val smallVideo: MediaResource?,
@@ -429,6 +531,6 @@ internal class Renditions(
     val fullVideo: MediaResource?,
 )
 
-internal class MediaResource(val url: String, val bytes: Long?)
+internal class MediaResource(val url: String, val bytes: Long?, val scaledThumbnail: Boolean = false)
 
 internal class TrashRecord(val changeTag: String, val zone: Map<String, String>)

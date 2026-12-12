@@ -19,13 +19,152 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
 
 class AppleProtocolTest {
+    @Test
+    fun `thumbnail requests the tile dimensions and falls back to the existing rendition`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val template = server.url("/scaled").toString() + "?format=\${f}&edge=\${m}"
+            val jpeg = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xd9.toByte())
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(server.records("alpha", thumbnailTemplate = template))
+            server.enqueue(MockResponse().setBody(Buffer().write(jpeg)))
+            server.enqueue(MockResponse().setBody("not an image"))
+            server.enqueue(MockResponse().setBody("regular thumbnail"))
+            val photo = library.page(0).photos.single()
+            val sized = assertNotNull(library.thumbnail(photo, 96))
+            assertTrue(sized.scaledToRequest)
+            assertContentEquals(jpeg, sized.bytes)
+            val fallback = assertNotNull(library.thumbnail(photo, 480))
+            assertFalse(fallback.scaledToRequest)
+            assertEquals("regular thumbnail", fallback.bytes.decodeToString())
+            server.recorded()
+            server.recorded()
+            for (edge in listOf("96", "480")) {
+                val request = server.recorded().requestUrl
+                assertEquals("/scaled", request?.encodedPath)
+                assertEquals(edge, request?.queryParameter("edge"))
+                assertEquals("public.jpeg", request?.queryParameter("format"))
+            }
+            assertEquals("/alpha/thumb", server.recorded().requestUrl?.encodedPath)
+        }
+    }
+
+    @Test
+    fun `year overview and date jump share one distribution lookup and fetch the target page directly`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val olderBucket = Instant.parse("2017-01-01T00:00:00Z")
+            val target = Instant.parse("2025-01-01T00:00:00Z")
+            val range = PhotoDateRange(target, target.plus(31, ChronoUnit.DAYS))
+            val field = dateDistribution(86_400_000, listOf(olderBucket to 80_000L, target to 65L))
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(distribution(field))
+            server.enqueue(server.records(
+                "previous", "target", date = target.toEpochMilli(),
+                dates = mapOf("previous" to target.minusSeconds(1).toEpochMilli()),
+            ))
+
+            assertEquals(PhotoYearSpan(2017, 2025), library.yearSpan(ZoneOffset.UTC))
+            assertEquals(PhotoYearSpan(2017, 2025), library.yearSpan(ZoneOffset.UTC))
+            val result = assertNotNull(library.findDate(range))
+            assertEquals(79_999L, result.startCursor)
+            assertEquals("target", result.firstMatch.id)
+            server.recorded()
+            val indexRequest = server.recorded()
+            assertTrue(indexRequest.requestUrl?.encodedPath.orEmpty().endsWith("/records/lookup"))
+            val lookup = JsonParser.parseString(indexRequest.body.readUtf8()).asJsonObject
+            assertEquals(DATE_INDEX_RECORD, lookup["records"].asJsonArray[0].asJsonObject["recordName"].asString)
+            val page = JsonParser.parseString(server.recorded().body.readUtf8()).asJsonObject
+            assertEquals(79_999L, page["query"].asJsonObject["filterBy"].asJsonArray[1]
+                .asJsonObject["fieldValue"].asJsonObject["value"].asLong)
+            assertNull(server.takeRequest(50, TimeUnit.MILLISECONDS))
+
+            library.invalidateDateIndex()
+            server.enqueue(distribution(field))
+            assertNotNull(library.yearSpan(ZoneOffset.UTC))
+            assertTrue(server.recorded().requestUrl?.encodedPath.orEmpty().endsWith("/records/lookup"))
+        }
+    }
+
+    @Test
+    fun `a period starting inside a bucket is resolved within that bucket`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val bucket = Instant.parse("2025-01-01T00:00:00Z")
+            val target = bucket.plus(9, ChronoUnit.HOURS)
+            val rank = 54L
+            val count = 90L
+            val fields = dateDistribution(86_400_000, listOf(bucket to count))
+            val pageRanks = ConcurrentLinkedQueue<Long>()
+            fun dateAt(rank: Long) = bucket.plus(rank * 10, ChronoUnit.MINUTES).toEpochMilli()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path.orEmpty().startsWith("/setup/requestWebAccessState")) {
+                        return json("""{"isICDRSDisabled":false}""")
+                    }
+                    if (request.requestUrl?.encodedPath.orEmpty().endsWith("/records/lookup")) return distribution(fields)
+                    val body = JsonParser.parseString(request.body.readUtf8()).asJsonObject
+                    val query = body["query"].asJsonObject
+                    if (query["recordType"].asString == "HyperionIndexCountLookup") {
+                        return MockResponse().setResponseCode(500)
+                    }
+                    val start = query["filterBy"].asJsonArray[1].asJsonObject["fieldValue"].asJsonObject["value"].asLong
+                    val limit = body["resultsLimit"].asInt / 2
+                    val ranks = start until minOf(start + limit, count)
+                    if (body["desiredKeys"].asJsonArray.size() == 1) {
+                        val records = ranks.joinToString(",") {
+                            """{"recordType":"CPLAsset","fields":{"assetDate":{"value":${dateAt(it)}}}}"""
+                        }
+                        return json("""{"records":[$records]}""")
+                    }
+                    pageRanks += start
+                    val ids = ranks.map { "photo-$it" }
+                    val dates = ranks.associate { "photo-$it" to dateAt(it) }
+                    return server.records(*ids.toTypedArray(), dates = dates)
+                }
+            }
+            val result = assertNotNull(library.findDate(PhotoDateRange(target, target.plusSeconds(3_600))))
+            assertEquals(rank, result.startCursor)
+            assertEquals("photo-$rank", result.firstMatch.id)
+            assertEquals(listOf(0L, rank), pageRanks.toList())
+        }
+    }
+
+    @Test
+    fun `a shifted distribution does not skip earlier matches`() = runBlocking {
+        MockWebServer().use { server ->
+            val library = server.restoredLibrary()
+            val target = Instant.parse("2025-01-01T00:00:00Z")
+            val earlier = target.minus(2, ChronoUnit.DAYS)
+            val field = dateDistribution(86_400_000, listOf(earlier to 4L, target to 1L))
+            server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(distribution(field))
+            server.enqueue(server.records("late", date = target.toEpochMilli()))
+            server.enqueue(json("""{"records":[{"fields":{"itemCount":{"value":5}}}]}"""))
+            fun asset(date: Instant) = json(
+                """{"records":[{"recordType":"CPLAsset","fields":{"assetDate":{"value":${date.toEpochMilli()}}}}]}""",
+            )
+            server.enqueue(asset(earlier))
+            server.enqueue(asset(target))
+            server.enqueue(asset(target))
+            server.enqueue(asset(target))
+            server.enqueue(server.records("first", date = target.toEpochMilli()))
+
+            val result = assertNotNull(library.findDate(PhotoDateRange(target, target.plusSeconds(3_600))))
+            assertEquals(1L, result.startCursor)
+            assertEquals("first", result.firstMatch.id)
+        }
+    }
+
     @Test
     fun `year navigation uses three metadata requests even for a large library`() = runBlocking {
         MockWebServer().use { server ->
             val library = server.restoredLibrary()
             server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(distribution("invalid"))
             server.enqueue(json("""{"records":[{"fields":{"itemCount":{"value":80000}}}]}"""))
             fun asset(date: Long) = """{"recordType":"CPLAsset","fields":{"assetDate":{"value":$date}}}"""
             val newest = Instant.parse("2026-03-01T10:00:00Z").toEpochMilli()
@@ -36,6 +175,7 @@ class AppleProtocolTest {
             val span = assertNotNull(library.yearSpan(ZoneOffset.UTC))
             assertEquals((2026 downTo 1999).toList(), span.years.toList())
             server.recorded()
+            assertTrue(server.recorded().requestUrl?.encodedPath.orEmpty().endsWith("/records/lookup"))
             val count = JsonParser.parseString(server.recorded().body.readUtf8()).asJsonObject
             assertEquals("HyperionIndexCountLookup", count["query"].asJsonObject["recordType"].asString)
             for (rank in listOf(0L, 79_992L)) {
@@ -90,6 +230,9 @@ class AppleProtocolTest {
                         if (request.path.orEmpty().startsWith("/setup/requestWebAccessState")) {
                             return json("""{"isICDRSDisabled":false}""")
                         }
+                        if (request.requestUrl?.encodedPath.orEmpty().endsWith("/records/lookup")) {
+                            return json("""{"records":[]}""")
+                        }
                         val body = JsonParser.parseString(request.body.readUtf8()).asJsonObject
                         val query = body["query"].asJsonObject
                         if (query["recordType"].asString == "HyperionIndexCountLookup") {
@@ -130,6 +273,7 @@ class AppleProtocolTest {
             val library = server.restoredLibrary()
             val target = Instant.ofEpochMilli(1_700_000_000_000)
             server.enqueue(json("""{"isICDRSDisabled":false}"""))
+            server.enqueue(json("""{"records":[]}"""))
             server.enqueue(json("""{"serverErrorCode":"BAD_REQUEST"}"""))
             server.enqueue(server.records("earlier", date = target.minusSeconds(1).toEpochMilli()))
             server.enqueue(server.records("target"))
@@ -769,12 +913,16 @@ class AppleProtocolTest {
 
     private fun MockWebServer.records(vararg ids: String, video: String? = null, bytes: Int = 8, revision: Boolean = true,
         mediaSuffix: String = "", includeVideoRenditions: Boolean = false,
-        date: Long = 1_700_000_000_000, screenshot: String? = null,
+        date: Long = 1_700_000_000_000, screenshot: String? = null, dates: Map<String, Long> = emptyMap(),
+        thumbnailTemplate: String? = null,
     ): MockResponse {
         val entries = ids.joinToString(",") { id ->
             val type = if (id == video) "public.mpeg-4" else "public.jpeg"
             val changeTag = if (revision) """"recordChangeTag":"asset-$id-revision",""" else ""
             val subtype = if (id == screenshot) ""","assetSubtypeV2":{"value":3}""" else ""
+            val plugin = thumbnailTemplate?.let {
+                ""","pluginFields":{"dynamic_resJPEGThumbResScaledTemplate":{"value":"$it"}}"""
+            }.orEmpty()
             val previewFields = if (includeVideoRenditions) """
                 "resVidSmallRes":{"value":{"downloadURL":"${url("/$id/video-small")}"}},
                 "resVidMedRes":{"value":{"downloadURL":"${url("/$id/video-medium")}","size":6}},
@@ -783,7 +931,7 @@ class AppleProtocolTest {
                 "resJPEGMedRes":{"value":{"downloadURL":"${url("/$id$mediaSuffix/detail")}"}},
             """.trimIndent()
             """
-            {"recordType":"CPLAsset","recordName":"$id",${changeTag}"fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":$date}$subtype}},
+            {"recordType":"CPLAsset","recordName":"$id",${changeTag}"fields":{"masterRef":{"value":{"recordName":"m-$id"}},"assetDate":{"value":${dates[id] ?: date}}$subtype}$plugin},
             {"recordType":"CPLMaster","recordName":"m-$id","fields":{
                 "filenameEnc":{"value":"c2FtcGxlLmpwZw=="},"resOriginalFileType":{"value":"$type"},
                 "resOriginalWidth":{"value":4032},"resOriginalHeight":{"value":3024},
@@ -795,6 +943,9 @@ class AppleProtocolTest {
     }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
+    private fun distribution(value: String) = json(
+        """{"records":[{"recordName":"$DATE_INDEX_RECORD","recordType":"CPLLibraryInfo","fields":{"cplAssetDistribution":{"value":"$value"}}}]}""",
+    )
     private fun MockWebServer.recorded() = requireNotNull(takeRequest(2, TimeUnit.SECONDS))
 
     private class MemoryStore : SessionStore {
@@ -810,6 +961,7 @@ class AppleProtocolTest {
     }
 
     private companion object {
+        const val DATE_INDEX_RECORD = "PrimarySync-0000-CI-CPLAssetByAssetDateWithoutHiddenOrDeleted"
         const val TEST_ACCOUNT = "test@example.invalid"
     }
 }
