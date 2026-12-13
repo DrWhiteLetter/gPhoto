@@ -46,6 +46,8 @@ internal class PhotoShareStore(context: Context) {
                 prune()
                 if (!root.isDirectory && !root.mkdirs()) throw IOException("Share staging unavailable")
                 val retained = root.walkTopDown().filter(File::isFile).sumOf(File::length)
+                // Recent grants may still be in use. Reject before creating files or fetching originals.
+                if (retained >= STORAGE_LIMIT) throw ShareLimitExceeded()
                 val limit = minOf(SHARE_LIMIT, STORAGE_LIMIT - retained)
                 val folder = Files.createTempDirectory(root.toPath(), "share-").toFile()
                 staged = folder

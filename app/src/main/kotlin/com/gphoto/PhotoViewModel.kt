@@ -7,6 +7,7 @@ import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.gphoto.core.AppleClient
 import com.gphoto.core.AppleFailure
@@ -101,7 +102,9 @@ internal sealed interface IncomingPhotos {
     ) : IncomingPhotos
 }
 
-internal class PhotoViewModel(application: Application) : AndroidViewModel(application) {
+internal class PhotoViewModel(application: Application, saved: SavedStateHandle) : AndroidViewModel(application) {
+    private val transfers = TransferState(saved)
+    private val cloudOwner get() = cloudDisk?.directory?.name
     private val account = AppleClient(KeystoreSessionStore(application, "apple-photos"))
     private val cloud = ApplePhotoLibrary(account)
     private var demo = DemoLibrary { application.resources.openRawResource(R.raw.demo_video) }
@@ -145,7 +148,10 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     fun restore() = work(Action.Restore) {
         val result = withContext(Dispatchers.IO) { account.restore() }
         when (result) {
-            SessionState.Restored -> openCloud(restoreViewport = true)
+            SessionState.Restored -> {
+                openCloud(restoreViewport = true)
+                if (incoming.value == null) incoming.value = transfers.result(cloudOwner)
+            }
             SessionState.ReauthenticationRequired -> {
                 discardCloudCache()
                 mutable.value = PhotoState(feedback = Feedback(Action.Restore, FailureReason.Reauthenticate))
@@ -245,6 +251,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private suspend fun discardCloudCache() {
+        transfers.dismissResult()
         cloudDisk = null
         previews.clear()
         withContext(Dispatchers.IO) { galleryDisk.clearCloud() }
@@ -503,7 +510,9 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun dismissIncomingPhotos() {
-        if (incoming.value !is IncomingPhotos.Progress) incoming.value = null
+        if (incoming.value is IncomingPhotos.Progress) return
+        transfers.dismissResult()
+        incoming.value = null
     }
 
     fun signInForUpload() {
@@ -543,7 +552,9 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
                 throw failure
             } finally {
                 if (incoming.value != null) {
-                    incoming.value = IncomingPhotos.Result(uploaded, duplicates, skipped, batch.size, issue, feedback)
+                    val result = IncomingPhotos.Result(uploaded, duplicates, skipped, batch.size, issue, feedback)
+                    transfers.rememberResult(cloudOwner, result)
+                    incoming.value = result
                 }
             }
         }
@@ -589,40 +600,82 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun beginExport(photo: Photo) {
-        if (state.value.busy == null) mutable.value = state.value.copy(pendingExport = photo, exported = false, feedback = null)
+        val current = state.value
+        if (current.busy != null) return
+        val owner = if (current.screen == Screen.Demo) DEMO_OWNER else cloudOwner
+        val rank = current.page.photos.indexOfFirst { it.id == photo.id }.takeIf { it >= 0 }?.plus(current.pageStart)
+        transfers.rememberExport(owner, photo, rank)
+        mutable.value = current.copy(pendingExport = photo, exported = false, feedback = null)
     }
 
     fun saveTo(tree: Uri?) {
-        val photo = state.value.pendingExport
-        if (photo == null) {
-            if (tree != null) {
-                Toast.makeText(
-                    getApplication<Application>(), R.string.export_interrupted, Toast.LENGTH_LONG,
-                ).show()
-            }
-            return
-        }
+        val request = transfers.takeExport()
+        val pending = state.value.pendingExport
         mutable.value = state.value.copy(pendingExport = null)
         if (tree == null) return
-        val source = library
-        work(Action.Export) {
-            stageCleanup.await()
-            exporter.export(source, photo) {
-                val context = getApplication<Application>()
-                val resolver = context.contentResolver
-                val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-                val document = DocumentsContract.createDocument(
-                    resolver, parent, photo.mimeType, safeName(photo.filename ?: context.getString(R.string.fallback_filename)),
-                ) ?: throw IOException("Document unavailable")
-                object : ExportTarget {
-                    override fun open() = resolver.openOutputStream(document, "w") ?: throw IOException("Document unavailable")
-                    override fun remove() {
-                        if (!DocumentsContract.deleteDocument(resolver, document)) throw IOException("Could not remove partial document")
+        if (pending != null) {
+            work(Action.Export) { writeExport(tree, pending) }
+            return
+        }
+        // Activity results can arrive before session restoration has finished.
+        viewModelScope.launch {
+            operation?.join()
+            val current = state.value
+            val isDemo = request?.owner == DEMO_OWNER && current.screen == Screen.Welcome
+            val sameAccount = current.screen == Screen.Cloud && cloudOwner != null && request?.owner == cloudOwner
+            if (request == null || (!isDemo && !sameAccount) || current.busy != null ||
+                current.cachedGallery || current.feedback != null || current.selected != null || current.search != null
+            ) {
+                exportInterrupted()
+                return@launch
+            }
+            work(Action.Export) {
+                val source = if (isDemo) demo else cloud
+                var page = current.page
+                var start = current.pageStart
+                if (page.photos.none(request::matches) && (request.rank >= 0 || isDemo)) {
+                    // Rank only locates a candidate page. A changed order must never select a different item.
+                    start = if (isDemo) 0 else (request.rank - source.pageSize / 2).coerceAtLeast(0)
+                    page = withContext(Dispatchers.IO) {
+                        var loaded = LibraryPage().append(source.browsePage(start))
+                        while (isDemo) {
+                            loaded = loaded.append(source.browsePage(loaded.nextCursor ?: break))
+                        }
+                        loaded
                     }
                 }
+                val photo = page.photos.singleOrNull(request::matches) ?: return@work exportInterrupted()
+                mutable.value = state.value.copy(
+                    screen = if (isDemo) Screen.Demo else Screen.Cloud, page = page, pageStart = start,
+                    selected = photo, newestPending = false,
+                )
+                writeExport(tree, photo)
             }
-            mutable.value = state.value.copy(exported = true)
         }
+    }
+
+    private fun exportInterrupted() {
+        Toast.makeText(getApplication<Application>(), R.string.export_interrupted, Toast.LENGTH_LONG).show()
+    }
+
+    private suspend fun writeExport(tree: Uri, photo: Photo) {
+        val source = library
+        stageCleanup.await()
+        exporter.export(source, photo) {
+            val context = getApplication<Application>()
+            val resolver = context.contentResolver
+            val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+            val document = DocumentsContract.createDocument(
+                resolver, parent, photo.mimeType, safeName(photo.filename ?: context.getString(R.string.fallback_filename)),
+            ) ?: throw IOException("Document unavailable")
+            object : ExportTarget {
+                override fun open() = resolver.openOutputStream(document, "w") ?: throw IOException("Document unavailable")
+                override fun remove() {
+                    if (!DocumentsContract.deleteDocument(resolver, document)) throw IOException("Could not remove partial document")
+                }
+            }
+        }
+        mutable.value = state.value.copy(exported = true)
     }
 
     fun cancelExport() {
@@ -668,6 +721,7 @@ internal class PhotoViewModel(application: Application) : AndroidViewModel(appli
     }
 
     private companion object {
+        const val DEMO_OWNER = "demo"
         val processStartedAt = System.currentTimeMillis()
         val unsafeFilenameCharacters = Regex("""[\p{Cntrl}\p{Cf}/\\]""")
         val filenameExtension = Regex("[a-zA-Z0-9]{1,16}")

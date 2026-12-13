@@ -28,6 +28,20 @@ class PhotoPinchTest {
     private val automation get() = instrumentation.uiAutomation
 
     @Test
+    fun positioningAndRenderingShareEntriesUntilTheSnapshotChanges() {
+        val photo = Photo("first", null, "image/jpeg", metadata = PhotoMetadata(capturedAt = Instant.EPOCH))
+        val snapshot = GalleryProjection(listOf(photo), Locale.GERMANY, ZoneOffset.UTC)
+        for (zoom in GalleryZoom.entries) {
+            val target = snapshot.entries(zoom)
+            assertSame(target, snapshot.entries(zoom))
+        }
+        assertSame(snapshot.entries(GalleryZoom.Large), snapshot.entries(GalleryZoom.Standard))
+        val changed = GalleryProjection(emptyList(), Locale.GERMANY, ZoneOffset.UTC)
+        assertTrue(changed.entries(GalleryZoom.Months).isEmpty())
+        assertEquals(1, snapshot.entries(GalleryZoom.Months).size)
+    }
+
+    @Test
     fun gallerySortsInterleavedMonthsAcrossPagesBeforeAddingHeadings() {
         fun photo(id: String, date: String? = null) =
             Photo(id, null, "image/jpeg", metadata = PhotoMetadata(capturedAt = date?.let(Instant::parse)))
@@ -283,6 +297,28 @@ class PhotoPinchTest {
             tap(awaitLabel("Videos"))
             awaitLabel("gPhoto-Demo.mp4")
             assertFalse(visibleNodes().any { it.contentDescription?.toString() == "gPhoto-18.jpg" })
+        }
+    }
+
+    @Test
+    fun pausedVideoStaysPausedAfterBackgrounding() {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            tap(awaitLabel("Search", "Suchen"))
+            setField("gPhoto-Demo")
+            tap(awaitLabel("Videos"))
+            tap(awaitLabel("gPhoto-Demo.mp4"))
+            tap(awaitLabel("Play video", "Video abspielen"))
+            tap(awaitLabel("Pause video", "Video pausieren"))
+            awaitLabel("Play video", "Video abspielen")
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+            scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+            awaitLabel("Play video", "Video abspielen")
+            SystemClock.sleep(500)
+            assertFalse(visibleNodes().any { it.contentDescription?.toString() in setOf("Pause video", "Video pausieren") })
+            awaitLabel("Play video", "Video abspielen")
         }
     }
 

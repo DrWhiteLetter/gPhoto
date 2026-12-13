@@ -95,3 +95,16 @@ Quellcode [Gallery.kt](app/src/main/kotlin/com/gphoto/Gallery.kt), [MainActivity
 - Beim Wechsel zwischen **Jahre**, **Monate** und **Alle** bleibt das bisherige Raster kurz sichtbar, während gPhoto den neuen Ausschnitt vorbereitet. Bei Zeitüberschreitung wechselt das Raster mit den verfügbaren Vorschauen.
 - Bereits sichtbare Miniaturen können beim Größenwechsel direkt wiederverwendet werden. Das Raster tauscht sie ohne erneutes Einblenden gegen die passende Größe aus.
 - Ein begrenzter Arbeitsspeicherbereich hält die vorbereiteten Größen der zuletzt sichtbaren Fotos bereit. Die bisherigen Regeln für die Position zum neuesten Rand und für den Fotoanker beim Ansichtswechsel gelten weiter.
+
+## Änderungen in 0.1.24
+
+- Beim Wechsel zwischen **Jahre**, **Monate** und **Alle** verwenden Positionierung und Darstellung dieselbe Liste. Eine geänderte Fotoliste, Sprache oder Zeitzone erfordert eine neue Zuordnung.
+- Der lokale Vorlauf richtet sich nach der Größe des Zielrasters und dem verfügbaren Speicher. Am neuesten Rand beginnt er mit den neuesten Fotos, sonst beim Ankerfoto und den benachbarten Reihen.
+- In **Alle** bereitet die App bei ruhendem Raster lokale Miniaturen für die dichteren Übersichten vor. Beim Wechsel erhält die lokale Vorbereitung ein Zeitfenster von 64 ms. Auf iCloud wartet dieser Schritt nicht. Fehlende Vorschauen können im sichtbaren Raster nachgeladen werden.
+- Kachelgrößen, Datumsmarken, Sortierung und Gesten bleiben unverändert.
+
+## Änderungen in 0.1.25
+
+- Sichtbare Galeriekacheln erhalten bei einem Netzwerkfehler oder einem vorübergehenden HTTP-Serverfehler bis zu drei weitere Ladeversuche nach 0,5, 1 und 2 Sekunden. Beim Verlassen des sichtbaren Bereichs, Öffnen der Detailansicht oder Wechsel in den Hintergrund endet die Wiederholung.
+- Bei fehlender Berechtigung, fehlender Datei oder einer Anfragedrosselung durch den Server wird die Anfrage nicht automatisch wiederholt. Das Vorladen startet keine Wiederholungsserie.
+- Die App kann eine dekodierte Vorschau anzeigen, während sie diese im Hintergrund komprimiert und speichert. Bei ausgelasteter Warteschlange kann die Aufnahme weiterer Schreibaufträge warten. Beim Löschen oder Abmelden werden ausstehende Aufträge für die betroffenen Fotos abgebrochen.

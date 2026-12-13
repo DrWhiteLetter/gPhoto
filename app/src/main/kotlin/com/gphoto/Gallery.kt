@@ -1,6 +1,8 @@
 package com.gphoto
 
 import android.text.format.DateFormat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
@@ -140,6 +142,49 @@ internal fun List<Photo>.inGalleryOrder(): List<Photo> {
     return displayOrder.map { photo -> if (photo.metadata.capturedAt == null) photo else dated.next() }
 }
 
+/** Scoped to one filtered, ordered snapshot and its date formatting settings. */
+internal class GalleryProjection(val photos: List<Photo>, locale: Locale, zone: ZoneId) {
+    private val standard by lazy { galleryEntries(photos, GalleryZoom.Standard, locale, zone) }
+    private val months by lazy { galleryEntries(photos, GalleryZoom.Months, locale, zone) }
+    private val years by lazy { galleryEntries(photos, GalleryZoom.Years, locale, zone) }
+
+    fun entries(zoom: GalleryZoom) = when (zoom) {
+        GalleryZoom.Years -> years
+        GalleryZoom.Months -> months
+        else -> standard
+    }
+}
+
+/** Estimate the target rows and visit the anchor row first, then its neighbours. */
+internal fun switchWindow(
+    photos: List<Photo>, anchorKey: Any?, atNewest: Boolean, anchorY: Int,
+    columns: Int, rowHeight: Int, viewportHeight: Int,
+): List<Photo> {
+    if (photos.isEmpty() || viewportHeight <= 0) return emptyList()
+    val rows = viewportHeight / rowHeight + 2
+    val count = minOf(photos.size, columns * rows)
+    if (atNewest) return photos.subList(photos.size - count, photos.size).asReversed()
+    val anchor = photos.indexOfFirst { it.galleryKey == anchorKey }
+    if (anchor < 0) return emptyList()
+    val row = anchor - anchor % columns
+    val above = (anchorY / rowHeight + 1).coerceIn(0, rows - 1)
+    val start = (row - above * columns).coerceIn(0, photos.size - count)
+    val end = start + count
+    return buildList(count) {
+        add(photos[anchor])
+        fun appendRow(first: Int) {
+            for (i in maxOf(start, first) until minOf(first + columns, end)) {
+                if (i != anchor) add(photos[i])
+            }
+        }
+        appendRow(row)
+        for (distance in 1..rows) {
+            appendRow(row + distance * columns)
+            appendRow(row - distance * columns)
+        }
+    }
+}
+
 internal fun galleryEntries(
     photos: List<Photo>, zoom: GalleryZoom, locale: Locale, zone: ZoneId = ZoneId.systemDefault(),
 ): List<GalleryEntry> {
@@ -245,6 +290,7 @@ internal fun Gallery(
     onZoom: suspend (GalleryZoom, Offset, Offset) -> Unit,
     onOpenPeriod: (String) -> Unit,
 ) {
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val latestState by rememberUpdatedState(state)
     val latestEntries by rememberUpdatedState(entries)
     val visibleKeys = remember(gridState) {
@@ -423,7 +469,8 @@ internal fun Gallery(
                         is GalleryEntry.Media -> GalleryTile(
                             entry.photo, state, model, zoom, originalAspect,
                             thumbnail = entry.photo.galleryThumbnail(tileWidth, originalAspect),
-                            loadPreview = !state.cachedGallery && entry.key in visibleKeys.value,
+                            loadPreview = !state.cachedGallery && state.selected == null &&
+                                lifecycle.isAtLeast(Lifecycle.State.RESUMED) && entry.key in visibleKeys.value,
                             returnBounds = onTileBounds.takeIf { entry.key == selectedKey },
                         )
                     }
@@ -553,7 +600,7 @@ private fun GalleryTile(
         Preview(
             model.previews, model.library, photo, PreviewSize.Thumbnail,
             thumbnail = thumbnail, originalAspect = originalAspect, allowLoad = loadPreview,
-            animateAppearance = false,
+            animateAppearance = false, retryVisible = true,
         )
         if (photo.isVideo) {
             if (zoom.isOverview) {

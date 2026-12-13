@@ -72,6 +72,8 @@ import java.time.ZoneId
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -130,10 +132,12 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
         val filtered = if (showScreenshots) rawPhotos else rawPhotos.filterNot { it.metadata.isScreenshot }
         if (browsing) filtered.inGalleryOrder() else filtered
     }
-    val entries = remember(photos, zoom, locale, zone) { galleryEntries(photos, zoom, locale, zone) }
+    val projection = remember(photos, locale, zone) { GalleryProjection(photos, locale, zone) }
+    val currentProjection by rememberUpdatedState(projection)
+    val entries = projection.entries(zoom)
 
     fun anchorPhoto(photoId: String, targetZoom: GalleryZoom) {
-        val targetEntries = if (targetZoom == zoom) entries else galleryEntries(photos, targetZoom, locale, zone)
+        val targetEntries = projection.entries(targetZoom)
         val index = targetEntries.indexOfFirst { it is GalleryEntry.Media && it.photo.id == photoId }
         val heading = index > 0 && targetEntries[index - 1] is GalleryEntry.Period
         libraryGridState.requestScrollToItem((index - (if (heading) 1 else 0)).coerceAtLeast(0) + state.gridLeadingItems)
@@ -144,7 +148,6 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val scope = rememberCoroutineScope()
     var zoomJob by remember { mutableStateOf<Job?>(null) }
     var zoomRequest by remember { mutableIntStateOf(0) }
-    val currentPhotos by rememberUpdatedState(photos)
     val photosByKey by rememberUpdatedState(remember(photos) { photos.associateBy(Photo::galleryKey) })
     val currentState by rememberUpdatedState(state)
     val source = model.library
@@ -156,7 +159,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
         ((available + gap) / columns - gap).coerceAtLeast(1)
     }
 
-    LaunchedEffect(source, libraryGridState, browsing, originalAspect) {
+    LaunchedEffect(source, libraryGridState, browsing, originalAspect, zoom, density) {
         if (!browsing) return@LaunchedEffect
         snapshotFlow { libraryGridState.layoutInfo.visibleItemsInfo.map { it.key } }.collectLatest { keys ->
             val visiblePhotos = keys.mapNotNull { photosByKey[it] }.take(48)
@@ -168,6 +171,19 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                 sizes.map { ThumbnailRequest(photo, photo.galleryThumbnail(it, originalAspect)) }.distinct()
             }
             model.previews.prepareGridSwitch(source, requests)
+            // While the grid is stationary, prepare local fallbacks for the denser overview.
+            if (!zoom.isOverview && currentState.selected == null && !currentState.cachedGallery) {
+                val layout = libraryGridState.layoutInfo
+                val width = tileWidth(GalleryZoom.Years)
+                val gap = with(density) { 1.dp.roundToPx() }
+                val columns = ((layout.viewportSize.width - gap) / (width + gap)).coerceAtLeast(1)
+                val anchor = layout.visibleItemsInfo.galleryAnchor(Offset.Unspecified)
+                val window = switchWindow(
+                    currentProjection.photos, anchor?.key, currentState.pageStart == 0L && !libraryGridState.canScrollForward,
+                    anchor?.offset?.y ?: 0, columns, width + gap, layout.viewportSize.height,
+                )
+                model.previews.warmSwitchWindow(source, window)
+            }
         }
     }
 
@@ -188,21 +204,29 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
         val width = tileWidth(target)
         val gap = with(density) { (if (target.isOverview) 1.dp else 3.dp).roundToPx() }
         val columns = ((layout.viewportSize.width - gap) / (width + gap)).coerceAtLeast(1)
-        val count = (columns * (layout.viewportSize.height / width + 2)).coerceIn(1, 120)
-        val anchorIndex = photos.indexOfFirst { it.galleryKey == anchorKey }.coerceAtLeast(0)
-        val windowStart = if (atNewest) (photos.size - count).coerceAtLeast(0)
-        else (anchorIndex - columns).coerceIn(0, (photos.size - count).coerceAtLeast(0))
-        val windowPhotos = photos.drop(windowStart).take(count)
-        val requests = windowPhotos.map { ThumbnailRequest(it, it.galleryThumbnail(width, originalAspect)) }
-        val priority = if (atNewest) requests.asReversed() else requests
-        model.previews.retainViewport(source, (priority.take(36).map { it.photo } +
-            visible.mapNotNull { photosByKey[it.key] }).distinctBy(Photo::id))
-        withTimeoutOrNull(240) {
-            model.previews.prepareGridSwitchWindow(source, priority)
+        val window = switchWindow(
+            photos, anchorKey, atNewest, if (photoId == null) anchor?.offset?.y ?: 0 else 0,
+            columns, width + gap, layout.viewportSize.height,
+        )
+        val priority = window.take(48)
+        model.previews.retainViewport(source, (priority + visible.mapNotNull { photosByKey[it.key] }).distinctBy(Photo::id))
+        withTimeoutOrNull(64) {
+            launch {
+                model.previews.prepareGridSwitch(source, priority.map { ThumbnailRequest(it, it.galleryThumbnail(width, originalAspect)) })
+            }
+            model.previews.warmSwitchWindow(source, window)
         }
+        // Paging may replace the snapshot during preparation. Only position the grid
+        // using the projection that Compose will consume for this exact snapshot.
+        var snapshot: GalleryProjection
+        var targetEntries: List<GalleryEntry>
+        do {
+            if (request != zoomRequest) return
+            snapshot = currentProjection
+            targetEntries = withContext(Dispatchers.Default) { snapshot.entries(target) }
+        } while (snapshot !== currentProjection)
         val latest = currentState
         if (request != zoomRequest || latest.screen != state.screen || latest.search != null || latest.selected != null) return
-        val targetEntries = galleryEntries(currentPhotos, target, locale, zone)
         openedYear = photoId != null && zoom == GalleryZoom.Years
         if (atNewest) {
             libraryGridState.requestScrollToItem(targetEntries.size + latest.gridLeadingItems)
@@ -214,7 +238,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                     focus == Offset.Unspecified -> anchor.offset.y
                     else -> {
                         val fraction = ((focus.y - anchor.offset.y) / anchor.size.height).coerceIn(0f, 1f)
-                        val photo = currentPhotos.firstOrNull { it.galleryKey == anchorKey }
+                        val photo = photosByKey[anchorKey]
                         val aspect = if (originalAspect) photo?.galleryAspectRatio() ?: 1f else 1f
                         (destination.y - fraction * width / aspect).roundToInt()
                     }
@@ -658,6 +682,7 @@ internal fun Preview(
     previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize, description: Boolean = true,
     zoom: PhotoZoom? = null, thumbnail: ThumbnailSize = ThumbnailSize.Standard,
     originalAspect: Boolean = false, allowLoad: Boolean = true, animateAppearance: Boolean = true,
+    retryVisible: Boolean = false,
 ) {
     var displayed by remember(previews, library, photo, size) { mutableStateOf<Bitmap?>(null) }
     var result by remember(previews, library, photo, size, thumbnail) {
@@ -669,7 +694,9 @@ internal fun Preview(
     LaunchedEffect(previews, library, photo, size, thumbnail, allowLoad) {
         if (result.loaded || !allowLoad) return@LaunchedEffect
         result = try {
-            PreviewResult(previews.load(library, photo, size, thumbnail) ?: result.image, loaded = true)
+            val loaded = if (retryVisible) retryGalleryPreview { previews.load(library, photo, size, thumbnail) }
+                else previews.load(library, photo, size, thumbnail)
+            PreviewResult(loaded ?: result.image, loaded = true)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

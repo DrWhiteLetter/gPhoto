@@ -3,8 +3,10 @@ package com.gphoto
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import androidx.core.graphics.scale
 import com.gphoto.core.AppleFailure
 import com.gphoto.core.ApplePhase
+import com.gphoto.core.FailureReason
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoThumbnail
@@ -20,6 +22,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -31,6 +35,27 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
+
+/** The visible tile owns the retry delay. Offscreen prefetch and detail requests stay single-shot. */
+internal suspend fun <T> retryGalleryPreview(
+    pause: suspend (Long) -> Unit = { delay(it) }, load: suspend () -> T,
+): T {
+    var retries = 0
+    while (true) {
+        try {
+            return load()
+        } catch (failure: AppleFailure) {
+            val transient = when (failure.reason) {
+                FailureReason.Network -> failure.httpStatus == null
+                FailureReason.ServiceUnavailable -> failure.httpStatus in 500..599
+                else -> false
+            }
+            if (!transient || retries == 3) throw failure
+            pause(500L shl retries++)
+            currentCoroutineContext().ensureActive()
+        }
+    }
+}
 
 internal enum class ThumbnailSize(val pixels: Int) {
     Compact(96), Small(192), Standard(320), Large(480);
@@ -84,15 +109,22 @@ internal class PreviewCache(
     }
     private var switchKeys = emptySet<Key>()
     private val flights = mutableMapOf<Key, Flight>()
+    // One writer, bounded backlog. Avoid holding the preview lock for compression or disk I/O.
+    private val writer = Dispatchers.IO.limitedParallelism(1)
+    private val writeSlots = Semaphore(12)
+    private val writes = mutableMapOf<Job, Key>()
     private val pendingDecodes = Semaphore(8)
     private val downloadSlots = Semaphore(4)
     private val decodeSlots = Semaphore(4)
     private val posterSlot = Semaphore(1)
     private val preheatSlot = Semaphore(1)
-    private data class DiskEntry(val file: File, val bytes: Long)
+    private class DiskEntry(val file: File, val bytes: Long, var access: Long)
 
     // The index belongs to the active gallery. No photo IDs or filenames are written to disk.
-    private val diskEntries = LinkedHashMap<Key, DiskEntry>(16, 0.75f, true)
+    private val diskEntries = mutableMapOf<Key, DiskEntry>()
+    // Asynchronous writes can finish after a more recent read. Order by access, not completion.
+    private val diskAccess = java.util.TreeMap<Long, Key>()
+    private var accessSequence = 0L
     private var diskBytes = 0L
 
     fun cached(
@@ -121,8 +153,8 @@ internal class PreviewCache(
             val edge = maxOf(source.width, source.height)
             if (edge < size.pixels) continue
             val scale = size.pixels.toFloat() / edge
-            val resized = if (edge == size.pixels) source else Bitmap.createScaledBitmap(
-                source, (source.width * scale).roundToInt().coerceAtLeast(1),
+            val resized = if (edge == size.pixels) source else source.scale(
+                (source.width * scale).roundToInt().coerceAtLeast(1),
                 (source.height * scale).roundToInt().coerceAtLeast(1), true,
             )
             synchronized(lock) {
@@ -132,17 +164,29 @@ internal class PreviewCache(
     }
 
     suspend fun preheat(library: PhotoLibrary, requests: List<ThumbnailRequest>) = preheatSlot.withPermit {
-        loadPreviewBatch(library, requests, reserveVisibleSlots = true)
+        loadPreviewBatch(library, requests)
     }
 
-    suspend fun prepareGridSwitchWindow(library: PhotoLibrary, requests: List<ThumbnailRequest>) {
-        prepareGridSwitch(library, requests)
-        val missing = requests.filter { cachedThumbnail(library, it.photo) == null }.take(24)
-        loadPreviewBatch(library, missing, reserveVisibleSlots = false)
+    // Never start a network request on the critical path of a grid switch.
+    suspend fun warmSwitchWindow(library: PhotoLibrary, photos: List<Photo>) = withContext(Dispatchers.IO) {
+        if (persistent(library) == null) return@withContext
+        val edge = ThumbnailSize.Compact.pixels
+        val limit = minOf(photos.size, thumbnails.bitmaps.maxSize() / (2 * edge * edge * 4))
+        repeat(minOf(limit, PREHEAT_WORKERS)) { worker ->
+            launch {
+                for (i in worker until limit step PREHEAT_WORKERS) {
+                    currentCoroutineContext().ensureActive()
+                    val photo = photos[i]
+                    if (!photo.isVideo && photo.previewRevision != null) {
+                        warmThumbnail(library, photo, compact = true)
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun loadPreviewBatch(
-        library: PhotoLibrary, requests: List<ThumbnailRequest>, reserveVisibleSlots: Boolean,
+        library: PhotoLibrary, requests: List<ThumbnailRequest>,
     ) {
         coroutineScope {
             repeat(minOf(requests.size, PREHEAT_WORKERS)) { worker ->
@@ -150,9 +194,7 @@ internal class PreviewCache(
                     for (index in worker until requests.size step PREHEAT_WORKERS) {
                         val (photo, size) = requests[index]
                         if (photo.isVideo || cached(library, photo, PreviewSize.Thumbnail, size) != null) continue
-                        if (reserveVisibleSlots) {
-                            while (downloadSlots.availablePermits < 3) delay(25)
-                        }
+                        while (downloadSlots.availablePermits < 3) delay(25)
                         try {
                             load(library, photo, PreviewSize.Thumbnail, size)
                         } catch (cancelled: CancellationException) {
@@ -166,16 +208,17 @@ internal class PreviewCache(
         }
     }
 
-    suspend fun warmThumbnail(library: PhotoLibrary, photo: Photo) = withContext(Dispatchers.IO) {
+    suspend fun warmThumbnail(library: PhotoLibrary, photo: Photo, compact: Boolean = false) = withContext(Dispatchers.IO) {
         val account = persistent(library) ?: return@withContext
         if (cachedThumbnail(library, photo) != null) return@withContext
         val key = key(library, photo, PreviewSize.Thumbnail)
-        val variants = listOf(ThumbnailSize.Small, ThumbnailSize.Compact, null, ThumbnailSize.Standard, ThumbnailSize.Large)
-            .map { key.copy(thumbnail = it) }
-        val (retained, bytes) = variants.firstNotNullOfOrNull { candidate ->
-            account.readThumbnail(photo, candidate.thumbnail)?.let { candidate to it }
+        val variants = if (compact) listOf(ThumbnailSize.Compact, ThumbnailSize.Small, null, ThumbnailSize.Standard, ThumbnailSize.Large)
+            else listOf(ThumbnailSize.Small, ThumbnailSize.Compact, null, ThumbnailSize.Standard, ThumbnailSize.Large)
+        val (retained, bytes) = variants.firstNotNullOfOrNull { variant ->
+            val candidate = key.copy(thumbnail = variant)
+            (thumbnails.encoded.get(candidate) ?: account.readThumbnail(photo, variant))?.let { candidate to it }
         } ?: return@withContext
-        val size = retained.thumbnail ?: ThumbnailSize.Standard
+        val size = if (compact) ThumbnailSize.Compact else retained.thumbnail ?: ThumbnailSize.Standard
         val bitmap = decodePreview(bytes, size.pixels, exact = true) ?: return@withContext
         currentCoroutineContext().ensureActive()
         thumbnails.encoded.put(retained, bytes)
@@ -224,14 +267,30 @@ internal class PreviewCache(
         val files = synchronized(lock) {
             val thumbnail = key(library, photo, PreviewSize.Thumbnail).copy(thumbnail = null)
             val detail = key(library, photo, PreviewSize.Detail)
-            val variants = listOf(thumbnail, detail) + ThumbnailSize.entries.map { thumbnail.copy(thumbnail = it) }
+            // Deleting an asset also invalidates work started for an earlier revision.
+            fun sameAsset(candidate: Key): Boolean {
+                if (candidate.library !== library) return false
+                return when (val identity = candidate.identity) {
+                    is Revision -> identity.id == photo.id
+                    is Photo -> identity.id == photo.id
+                    else -> false
+                }
+            }
+            val variants = buildSet {
+                add(thumbnail)
+                add(detail)
+                ThumbnailSize.entries.forEach { add(thumbnail.copy(thumbnail = it)) }
+                flights.keys.filterTo(this, ::sameAsset)
+                writes.values.filterTo(this, ::sameAsset)
+            }
+            writes.filterValues(::sameAsset).keys.forEach { it.cancel() }
             variants.forEach { key ->
                 flights.remove(key)?.task?.cancel()
                 pool(key.size).bitmaps.remove(key)
                 pool(key.size).encoded.remove(key)
                 switchBitmaps.remove(key)
             }
-            switchKeys = switchKeys - variants.toSet()
+            switchKeys = switchKeys - variants
             variants.mapNotNull(::forgetDiskEntry)
         }
         deleteFiles(files)
@@ -239,6 +298,7 @@ internal class PreviewCache(
 
     fun clear() {
         val files = synchronized(lock) {
+            writes.keys.toList().forEach { it.cancel() }
             val tasks = flights.values.map(Flight::task)
             flights.clear()
             switchKeys = emptySet()
@@ -250,6 +310,7 @@ internal class PreviewCache(
             }
             diskEntries.values.map(DiskEntry::file).also {
                 diskEntries.clear()
+                diskAccess.clear()
                 diskBytes = 0
             }
         }
@@ -292,7 +353,14 @@ internal class PreviewCache(
         } else null
         val disk = if (stored == null && account == null && thumbnail != null) {
             synchronized(lock) {
-                candidates.firstNotNullOfOrNull { candidate -> diskEntries[candidate]?.let { candidate to it } }
+                candidates.firstNotNullOfOrNull { candidate ->
+                    diskEntries[candidate]?.let { entry ->
+                        diskAccess.remove(entry.access)
+                        entry.access = ++accessSequence
+                        diskAccess[entry.access] = candidate
+                        candidate to entry
+                    }
+                }
             }
         } else null
         val local = stored ?: persistentBytes ?: disk?.let { (candidate, entry) ->
@@ -333,39 +401,58 @@ internal class PreviewCache(
         val rawBytes = bytes?.takeIf { it.size <= MAX_THUMBNAIL_BYTES }
         val diskKey = if (rawBytes == null) key else sourceKey
         val saveSmallVariant = keepSmallVariant && sourceKey != key && (!shouldSave || diskKey != key)
-        if (account != null && (shouldSave || saveSmallVariant)) {
-            val resized = if (rawBytes == null || saveSmallVariant) {
-                withContext(Dispatchers.Default) { encodeThumbnail(bitmap) }
-            } else null
-            if (shouldSave && synchronized(lock) { flights[key] === flight }) {
-                (rawBytes ?: resized)?.let { account.writeThumbnail(photo, it, diskKey.thumbnail) }
+        val persist = if (account != null) shouldSave || saveSmallVariant
+            else shouldSave && cacheDir != null && diskMaxBytes > 0
+        if (persist) writeSlots.acquire()
+        val access = if (persist && account == null) synchronized(lock) { ++accessSequence } else 0L
+        val job = if (persist) scope.launch(writer, start = CoroutineStart.LAZY) {
+            try {
+                if (account != null) {
+                    val resized = if (rawBytes == null || saveSmallVariant) encodeThumbnail(bitmap) else null
+                    // Serialize the cancellation check with Account.removePhoto and discard.
+                    val context = currentCoroutineContext()
+                    synchronized(account) {
+                        context.ensureActive()
+                        if (shouldSave) (rawBytes ?: resized)?.let { account.writeThumbnail(photo, it, diskKey.thumbnail) }
+                        if (saveSmallVariant && resized != null) account.writeThumbnail(photo, resized, thumbnail)
+                    }
+                } else {
+                    val staged = stageThumbnail(rawBytes, bitmap, access) ?: return@launch
+                    val context = currentCoroutineContext()
+                    val obsolete = synchronized(lock) {
+                        if (context[Job]?.isActive == true) storeDiskEntry(diskKey, staged) else listOf(staged.file)
+                    }
+                    obsolete.forEach(File::delete)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A failed cache write must not cancel the gallery or invalidate an available bitmap.
             }
-            if (saveSmallVariant && resized != null && synchronized(lock) { flights[key] === flight }) {
-                account.writeThumbnail(photo, resized, thumbnail)
-            }
-        }
-        val staged = if (account == null && shouldSave) {
-            stageThumbnail(rawBytes, bitmap)
         } else null
-        var committed = false
-        try {
-            currentCoroutineContext().ensureActive()
-            val obsolete = synchronized(lock) {
-                if (flights[key] !== flight) return null
-                if (bytes != null && bytes.size <= pool.encoded.maxSize()) pool.encoded.put(sourceKey, bytes)
-                pool.bitmaps.put(key, bitmap)
-                if (key in switchKeys) switchBitmaps.put(key, bitmap)
-                if (staged == null) emptyList() else {
-                    val evicted = storeDiskEntry(diskKey, staged)
-                    committed = true
-                    evicted
+        synchronized(lock) {
+            if (flights[key] !== flight) {
+                job?.cancel()
+                if (persist) writeSlots.release()
+                return null
+            }
+            if (bytes != null && bytes.size <= pool.encoded.maxSize()) pool.encoded.put(sourceKey, bytes)
+            pool.bitmaps.put(key, bitmap)
+            if (key in switchKeys) switchBitmaps.put(key, bitmap)
+            if (job != null) {
+                writes[job] = key
+                job.invokeOnCompletion {
+                    synchronized(lock) { writes.remove(job) }
+                    writeSlots.release()
                 }
             }
-            obsolete.forEach(File::delete)
-            return bitmap
-        } finally {
-            if (!committed) staged?.file?.delete()
         }
+        job?.start()
+        return bitmap
+    }
+
+    internal suspend fun awaitWrites() {
+        synchronized(lock) { writes.keys.toList() }.joinAll()
     }
 
     private fun readThumbnail(file: File): ByteArray? = try {
@@ -380,7 +467,7 @@ internal class PreviewCache(
         return if (bitmap.compress(format, 85, output)) output.toByteArray() else null
     }
 
-    private fun stageThumbnail(bytes: ByteArray?, bitmap: Bitmap): DiskEntry? {
+    private fun stageThumbnail(bytes: ByteArray?, bitmap: Bitmap, access: Long): DiskEntry? {
         val directory = cacheDir ?: return null
         if (diskMaxBytes == 0L) return null
         var staged: File? = null
@@ -399,7 +486,7 @@ internal class PreviewCache(
             val length = file.length()
             if (!saved || length !in 1..minOf(MAX_THUMBNAIL_BYTES.toLong(), diskMaxBytes)) return null
             retained = true
-            return DiskEntry(file, length)
+            return DiskEntry(file, length, access)
         } catch (_: IOException) {
             return null
         } finally {
@@ -409,6 +496,7 @@ internal class PreviewCache(
 
     // Access and accounting stay under the preview lock. Disk I/O stays outside it.
     private fun forgetDiskEntry(key: Key): File? = diskEntries.remove(key)?.let { entry ->
+        diskAccess.remove(entry.access)
         diskBytes -= entry.bytes
         entry.file
     }
@@ -416,13 +504,11 @@ internal class PreviewCache(
     private fun storeDiskEntry(key: Key, entry: DiskEntry): List<File> = buildList {
         forgetDiskEntry(key)?.let(::add)
         diskEntries[key] = entry
+        diskAccess[entry.access] = key
         diskBytes += entry.bytes
-        val entries = diskEntries.values.iterator()
         while (diskBytes > diskMaxBytes || diskEntries.size > MAX_DISK_ENTRIES) {
-            val oldest = entries.next()
-            entries.remove()
-            diskBytes -= oldest.bytes
-            add(oldest.file)
+            val oldest = checkNotNull(diskAccess.firstEntry()).value
+            add(checkNotNull(forgetDiskEntry(oldest)))
         }
     }
 
@@ -454,8 +540,8 @@ internal class PreviewCache(
         val decodedEdge = maxOf(bitmap.width, bitmap.height)
         if (!exact || decodedEdge <= limit) return bitmap
         val scale = limit.toFloat() / decodedEdge
-        return Bitmap.createScaledBitmap(
-            bitmap, (bitmap.width * scale).roundToInt().coerceAtLeast(1),
+        return bitmap.scale(
+            (bitmap.width * scale).roundToInt().coerceAtLeast(1),
             (bitmap.height * scale).roundToInt().coerceAtLeast(1), true,
         ).also { if (it !== bitmap) bitmap.recycle() }
     }

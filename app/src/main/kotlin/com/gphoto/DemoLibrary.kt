@@ -6,6 +6,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Shader
+import androidx.core.graphics.createBitmap
 import com.gphoto.core.Photo
 import com.gphoto.core.DatedPhotoPage
 import com.gphoto.core.PhotoDateRange
@@ -95,7 +96,7 @@ internal class DemoLibrary(private val openVideo: (() -> InputStream)? = null) :
         val seed = photo.id.substringAfter('-').toInt()
         val random = Random(seed)
         val palette = palettes[(seed - 1) % palettes.size]
-        val bitmap = Bitmap.createBitmap(width, width * 4 / 5, Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(width, width * 4 / 5, Bitmap.Config.ARGB_8888)
         try {
             val canvas = Canvas(bitmap)
             canvas.scale(width / 1000f, width / 1000f)

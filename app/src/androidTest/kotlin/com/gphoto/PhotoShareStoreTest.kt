@@ -48,6 +48,36 @@ class PhotoShareStoreTest {
     }
 
     @Test
+    fun fullBudgetPreservesRecentSharesAndAvoidsDownloads() = runBlocking {
+        directory.mkdirs()
+        val recent = File.createTempFile("recent", ".jpg", directory)
+        val expired = File.createTempFile("expired", ".jpg", directory)
+        val photos = DemoLibrary().page(0).photos.take(1)
+        val library = object : PhotoLibrary by DemoLibrary() {
+            override suspend fun download(photo: Photo, destination: OutputStream) {
+                fail("No download should start at capacity")
+            }
+        }
+        try {
+            assertTrue(expired.setLastModified(System.currentTimeMillis() - 86_401_000L))
+            for (extra in 0L..1L) {
+                java.io.RandomAccessFile(recent, "rw").use { it.setLength(512L * 1024 * 1024 + extra) }
+                try {
+                    PhotoShareStore(context).prepare(library, photos) { "demo.jpg" }
+                    fail("Expected the storage limit")
+                } catch (_: ShareLimitExceeded) {
+                    assertTrue(recent.exists())
+                    assertFalse(expired.exists())
+                }
+            }
+        } finally {
+            recent.delete()
+            expired.delete()
+        }
+        Unit
+    }
+
+    @Test
     fun failedBatchDiscardsPartiallyStagedFiles() = runBlocking {
         val before = directory.listFiles().orEmpty().toSet()
         val photos = DemoLibrary().page(0).photos.take(2)

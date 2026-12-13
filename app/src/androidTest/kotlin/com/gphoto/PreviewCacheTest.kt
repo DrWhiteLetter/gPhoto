@@ -76,10 +76,12 @@ class PreviewCacheTest {
             assertNotNull(cache.load(library, new, PreviewSize.Thumbnail, ThumbnailSize.Small))
             assertEquals(1, requests.get())
 
+            cache.awaitWrites()
             val restartedDisk = GalleryDiskCache(directory).demo
             restartedDisk.writeThumbnail(existing, byteArrayOf(1, 2, 3), ThumbnailSize.Compact)
             val restarted = PreviewCache(persistent = { restartedDisk })
             assertNotNull(restarted.load(library, existing, PreviewSize.Thumbnail, ThumbnailSize.Compact))
+            restarted.awaitWrites()
             for ((photo, size) in listOf(existing to ThumbnailSize.Compact, new to ThumbnailSize.Small)) {
                 assertArrayEquals(bytes, restartedDisk.readThumbnail(photo))
                 val compact = requireNotNull(restartedDisk.readThumbnail(photo, size))
@@ -118,6 +120,7 @@ class PreviewCacheTest {
             assertEquals(192, maxOf(warmed.width, warmed.height))
             assertSame(warmed, cache.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Small))
 
+            cache.awaitWrites()
             val restarted = PreviewCache(persistent = { disk.demo })
             val compact = requireNotNull(restarted.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Compact))
             assertEquals(96, maxOf(compact.width, compact.height))
@@ -125,10 +128,50 @@ class PreviewCacheTest {
 
             val large = requireNotNull(restarted.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Large))
             assertTrue(large.width > warmed.width)
+            restarted.awaitWrites()
             assertEquals(listOf(192, 480), requests)
         } finally {
             directory.deleteRecursively()
         }
+    }
+
+    @Test
+    fun switchWindowCoversDenseGridsAndStartsAtTheAnchor() {
+        val photos = List(750) { Photo(it.toString(), null, "image/jpeg") }
+        val newest = switchWindow(photos, null, true, 0, 13, 28, 600)
+        assertEquals(299, newest.size)
+        assertSame(photos.last(), newest.first())
+        for (index in listOf(0, 327, 749)) {
+            val window = switchWindow(photos, photos[index].galleryKey, false, 280, 13, 28, 600)
+            assertSame(photos[index], window.first())
+            assertEquals(299, window.distinct().size)
+            if (index == 327) assertTrue(photos[200] in window && photos[450] in window)
+        }
+        assertTrue(switchWindow(photos, "missing", false, 0, 13, 28, 600).isEmpty())
+    }
+
+    @Test
+    fun switchWarmsLocalFallbacksBeyondFirstRowsWithoutDownloadingMissingPhotos() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "switch-test-").toFile()
+        val demo = DemoLibrary()
+        val photos = List(140) { Photo(it.toString(), null, "image/jpeg", previewRevision = "1") }
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray = error("Unexpected download")
+        }
+        try {
+            val disk = GalleryDiskCache(directory)
+            val bytes = requireNotNull(demo.preview(demo.page(0).photos.first(), PreviewSize.Thumbnail))
+            disk.demo.writeThumbnail(photos.last(), bytes, ThumbnailSize.Small)
+            val cache = PreviewCache(maxBytes = 16 * 1024 * 1024, persistent = { disk.demo })
+            cache.warmSwitchWindow(library, photos)
+            assertNull(cache.cachedThumbnail(library, photos.first()))
+            val bitmap = requireNotNull(cache.cached(library, photos.last(), PreviewSize.Thumbnail, ThumbnailSize.Compact))
+            assertEquals(96, maxOf(bitmap.width, bitmap.height))
+        } finally {
+            directory.deleteRecursively()
+        }
+        Unit
     }
 
     @Test
@@ -242,6 +285,7 @@ class PreviewCacheTest {
             val first = GalleryDiskCache(directory).openCloud("account-a")
             val firstProcess = PreviewCache(persistent = { first })
             assertNotNull(firstProcess.load(source(), photo, PreviewSize.Thumbnail))
+            firstProcess.awaitWrites()
             first.writeSnapshot(GallerySnapshot(12, listOf(photo)))
             firstProcess.clear()
 
@@ -267,6 +311,7 @@ class PreviewCacheTest {
             assertNotNull(secondProcess.load(secondSource, updated, PreviewSize.Thumbnail))
             assertEquals(2, requests.get())
 
+            secondProcess.awaitWrites()
             val other = restarted.openCloud("account-b")
             assertNull(other.readSnapshot())
             assertNull(other.readThumbnail(photo))
@@ -367,6 +412,7 @@ class PreviewCacheTest {
             val cache = PreviewCache(directory, maxBytes = 512 * 1024, encodedMaxBytes = thumbnail.size * 5)
             photos.forEach { assertNotNull(cache.load(library, it, PreviewSize.Thumbnail)) }
             assertNull(cache.cached(library, photos.first(), PreviewSize.Thumbnail))
+            cache.awaitWrites()
             assertEquals(400, directory.listFiles().orEmpty().size)
 
             photos.asReversed().forEach { assertNotNull(cache.load(library, it, PreviewSize.Thumbnail)) }
@@ -376,6 +422,7 @@ class PreviewCacheTest {
                 while (directory.listFiles().orEmpty().isNotEmpty()) delay(10)
             }
             assertNotNull(cache.load(library, photos.first(), PreviewSize.Thumbnail))
+            cache.awaitWrites()
             assertEquals(401, requests.get())
         } finally {
             directory.deleteRecursively()
@@ -400,20 +447,24 @@ class PreviewCacheTest {
         try {
             val cache = PreviewCache(directory, maxBytes = 1, encodedMaxBytes = 1, diskMaxBytes = thumbnail.size * 2L)
             assertNotNull(cache.load(library, first, size))
+            cache.awaitWrites()
             val firstFile = directory.listFiles().orEmpty().single()
             assertNotNull(cache.load(library, second, size))
             assertNotNull(cache.load(library, first, size))
             assertNotNull(cache.load(library, third, size))
+            cache.awaitWrites()
             assertEquals(3, requests.get())
             assertEquals(2, directory.listFiles().orEmpty().size)
             assertTrue(firstFile.exists())
 
             firstFile.writeText("corrupt preview")
             assertNotNull(cache.load(library, first, size))
+            cache.awaitWrites()
             assertFalse(firstFile.exists())
             assertEquals(4, requests.get())
             cache.remove(library, first)
             assertNotNull(cache.load(library, first, size))
+            cache.awaitWrites()
             assertEquals(5, requests.get())
         } finally {
             directory.deleteRecursively()
