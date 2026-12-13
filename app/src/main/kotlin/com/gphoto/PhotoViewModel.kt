@@ -72,6 +72,7 @@ internal data class PhotoState(
     val page: LibraryPage = LibraryPage(),
     val pageStart: Long = 0,
     val cachedGallery: Boolean = false,
+    val startupTail: Set<Photo> = emptySet(),
     val newestPending: Boolean = false,
     val autoFillAllowed: Boolean = true,
     val search: LibrarySearch? = null,
@@ -90,7 +91,21 @@ internal data class PhotoState(
     val canBrowse get() = !cachedGallery && (busy == null || busy == Action.Prefetch)
     val hasNewerPhotos get() = search == null && !cachedGallery && pageStart > 0
     val canAutoLoad get() = search?.autoLoad ?: (!cachedGallery && autoFillAllowed)
+    val fillingStartup get() = screen == Screen.Cloud && pageStart == 0L && search == null &&
+        !cachedGallery && autoFillAllowed && page.nextCursor != null && page.photos.isNotEmpty() &&
+        page.photos.size < GalleryDiskCache.MAX_SNAPSHOT_PHOTOS
     val gridLeadingItems get() = if (feedback != null && marked.isEmpty()) 1 else 0
+}
+
+/** Keep unconfirmed items for display only. Live records always replace matching cached IDs. */
+internal fun PhotoState.withFreshPage(next: LibraryPage): PhotoState {
+    val advanced = next.photos.size > page.photos.size
+    val tail = if (startupTail.isEmpty() || next.nextCursor == null || !advanced ||
+        next.photos.size >= GalleryDiskCache.MAX_SNAPSHOT_PHOTOS) emptySet() else {
+        val confirmed = next.photos.mapTo(hashSetOf(), Photo::id)
+        startupTail.filterTo(linkedSetOf()) { it.id !in confirmed }
+    }
+    return copy(page = next, cachedGallery = false, startupTail = tail, autoFillAllowed = advanced)
 }
 
 internal sealed interface IncomingPhotos {
@@ -228,25 +243,31 @@ internal class PhotoViewModel(application: Application, saved: SavedStateHandle)
             return
         }
 
-        withContext(Dispatchers.IO) { cloud.checkPhotoAccess() }
+        // Decode local thumbnails during validation, but never expose them before access is confirmed.
+        val cached = viewport.photos.distinctBy(Photo::id)
         coroutineScope {
-            val fresh = async(Dispatchers.IO) {
-                try {
-                    Result.success(cloud.browsePage(0))
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    Result.failure(failure)
-                }
+            launch(Dispatchers.IO) { cloud.checkPhotoAccess() }
+            previews.warmSwitchWindow(cloud, cached.take(48))
+        }
+        mutable.value = state.value.copy(
+            startupTail = cached.toSet(), cachedGallery = true, dateTarget = null,
+        )
+        loadPage()
+    }
+
+    // Owned by the visible gallery. A search, selection or foreground operation cancels this work.
+    suspend fun extendStartup(previous: LibraryPage) {
+        val current = state.value
+        if (!current.fillingStartup || previous !== current.page || current.busy != null ||
+            current.selected != null || current.marked.isNotEmpty() || current.feedback != null) return
+        try {
+            loadPage()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (state.value.page === previous && state.value.busy == null) {
+                handleFailure(Action.Prefetch, failure)
             }
-            for (row in viewport.photos.chunked(4).asReversed()) {
-                coroutineScope { row.forEach { photo -> launch { previews.warmThumbnail(cloud, photo) } } }
-            }
-            mutable.value = state.value.copy(
-                page = LibraryPage(viewport.photos), pageStart = 0,
-                cachedGallery = true, dateTarget = null,
-            )
-            replaceCachedGallery(fresh.await().getOrThrow())
         }
     }
 
@@ -314,7 +335,7 @@ internal class PhotoViewModel(application: Application, saved: SavedStateHandle)
             state.value.copy(dateRequest = null, dateNotFound = true)
         } else {
             state.value.copy(
-                page = LibraryPage().append(result.page), pageStart = result.startCursor,
+                page = LibraryPage().append(result.page), pageStart = result.startCursor, startupTail = emptySet(),
                 autoFillAllowed = true, newestPending = false, dateRequest = null, dateTarget = result.firstMatch.id,
             )
         }
@@ -386,30 +407,27 @@ internal class PhotoViewModel(application: Application, saved: SavedStateHandle)
     }
 
     private suspend fun loadPage() {
-        if (state.value.cachedGallery) {
-            replaceCachedGallery(withContext(Dispatchers.IO) { cloud.browsePage(0) })
-            return
-        }
-        val previous = state.value.page
+        val current = state.value
+        val previous = current.page
         val cursor = previous.nextCursor ?: return
         val source = library
         val next = withContext(Dispatchers.IO) {
             val page = source.browsePage(cursor)
             previous.append(page.copy(nextCursor = page.nextCursor?.takeIf { it > cursor }))
         }
+        fun stillCurrent() = state.value.run {
+            page === previous && busy == current.busy && screen == current.screen && search == current.search
+        }
+        if (!stillCurrent()) return
+        val updated = current.withFreshPage(next)
+        if (source === cloud && current.pageStart == 0L && previous.photos.size < GalleryDiskCache.MAX_SNAPSHOT_PHOTOS) {
+            cacheNewest(next.photos + updated.startupTail)
+        }
+        if (!stillCurrent()) return
         mutable.value = state.value.copy(
-            page = next,
-            autoFillAllowed = next.photos.size > previous.photos.size,
+            page = next, startupTail = updated.startupTail, cachedGallery = false,
+            autoFillAllowed = updated.autoFillAllowed,
         )
-        if (source === cloud && cursor == 0L) cacheNewest(next.photos)
-    }
-
-    private suspend fun replaceCachedGallery(page: PhotoPage) {
-        mutable.value = state.value.copy(
-            page = LibraryPage().append(page), pageStart = 0, cachedGallery = false, autoFillAllowed = true,
-            newestPending = true, dateTarget = null,
-        )
-        cacheNewest(page.photos)
     }
 
     private suspend fun cacheNewest(photos: List<Photo>) {
@@ -420,7 +438,7 @@ internal class PhotoViewModel(application: Application, saved: SavedStateHandle)
     fun refresh() = work(Action.Library) {
         if (state.value.screen == Screen.Cloud) cloud.invalidateDateIndex()
         mutable.value = state.value.copy(
-            page = LibraryPage(), pageStart = 0L, cachedGallery = false, selected = null, marked = emptySet(),
+            page = LibraryPage(), pageStart = 0L, cachedGallery = false, startupTail = emptySet(), selected = null, marked = emptySet(),
             dateRequest = null, dateTarget = null, newestPending = true,
         )
         loadPage()
@@ -691,23 +709,27 @@ internal class PhotoViewModel(application: Application, saved: SavedStateHandle)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                val feedback = Feedback(state.value.busy ?: action, failure)
-                if (feedback.reason == FailureReason.Reauthenticate) {
-                    discardCloudCache()
-                    mutable.value = if (state.value.screen == Screen.Cloud) PhotoState(feedback = feedback)
-                    else state.value.copy(feedback = feedback)
-                } else if (state.value.cachedGallery && feedback.reason in setOf(
-                    FailureReason.WebAccess, FailureReason.ApprovalRequired, FailureReason.PhotoAccessDenied,
-                )) {
-                    mutable.value = state.value.copy(
-                        page = LibraryPage(), pageStart = 0, cachedGallery = false, feedback = feedback,
-                    )
-                } else {
-                    mutable.value = state.value.copy(feedback = feedback)
-                }
+                handleFailure(state.value.busy ?: action, failure)
             } finally {
                 mutable.value = state.value.copy(busy = null)
             }
+        }
+    }
+
+    private suspend fun handleFailure(action: Action, failure: Exception) {
+        val feedback = Feedback(action, failure)
+        if (feedback.reason == FailureReason.Reauthenticate) {
+            discardCloudCache()
+            mutable.value = if (state.value.screen == Screen.Cloud) PhotoState(feedback = feedback)
+            else state.value.copy(feedback = feedback)
+        } else if ((state.value.cachedGallery || state.value.startupTail.isNotEmpty()) && feedback.reason in setOf(
+            FailureReason.WebAccess, FailureReason.ApprovalRequired, FailureReason.PhotoAccessDenied,
+        )) {
+            mutable.value = state.value.copy(
+                page = LibraryPage(), pageStart = 0, cachedGallery = false, startupTail = emptySet(), feedback = feedback,
+            )
+        } else {
+            mutable.value = state.value.copy(feedback = feedback)
         }
     }
 

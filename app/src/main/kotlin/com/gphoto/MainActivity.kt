@@ -125,7 +125,10 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     var jumpYear by rememberSaveable { mutableStateOf<Int?>(null) }
     val locale = LocalConfiguration.current.locales[0]
     val zone = ZoneId.systemDefault()
-    val rawPhotos = state.visiblePage.photos
+    val livePhotos = state.visiblePage.photos
+    val rawPhotos = remember(livePhotos, state.startupTail, state.search == null) {
+        if (state.search == null && state.startupTail.isNotEmpty()) livePhotos + state.startupTail else livePhotos
+    }
     val showScreenshots = !hideScreenshots || state.search?.query?.media == MediaFilter.Screenshots
     val browsing = state.search == null
     val photos = remember(rawPhotos, showScreenshots, browsing) {
@@ -260,7 +263,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     LaunchedEffect(state.newestPending, state.cachedGallery, state.busy, state.page.nextCursor, entries.size, browsing) {
         if (browsing && state.newestPending && (state.cachedGallery || state.busy == null && state.page.nextCursor != 0L)) {
             libraryGridState.requestScrollToItem(entries.size + state.gridLeadingItems)
-            if (!state.cachedGallery) model.consumeNewestTarget()
+            model.consumeNewestTarget()
         }
     }
     LaunchedEffect(state.dateTarget, state.busy) {
@@ -437,7 +440,8 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                 }
             }
             PhotoViewer(
-                state = state, photos = photos, selected = selected, library = model.library, previews = model.previews,
+                state = state, photos = if (state.startupTail.isEmpty()) photos else photos.filterNot { it in state.startupTail },
+                selected = selected, library = model.library, previews = model.previews,
                 darkTheme = darkTheme,
                 onSelect = model::select,
                 onClose = { model.select(null) },
@@ -551,7 +555,7 @@ private fun LibraryHeader(
     onGridZoom: (GalleryZoom) -> Unit, onOriginalAspect: () -> Unit, onHideScreenshots: () -> Unit, onSearch: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
-    val count = state.page.photos.size
+    val count = state.page.photos.size + state.startupTail.size
     val locale = LocalConfiguration.current.locales[0]
     val countText = remember(count, locale) { NumberFormat.getIntegerInstance(locale).format(count) }
 
@@ -682,17 +686,24 @@ internal fun Preview(
     previews: PreviewCache, library: PhotoLibrary, photo: Photo, size: PreviewSize, description: Boolean = true,
     zoom: PhotoZoom? = null, thumbnail: ThumbnailSize = ThumbnailSize.Standard,
     originalAspect: Boolean = false, allowLoad: Boolean = true, animateAppearance: Boolean = true,
-    retryVisible: Boolean = false,
+    retryVisible: Boolean = false, localOnly: Boolean = false,
 ) {
-    var displayed by remember(previews, library, photo, size) { mutableStateOf<Bitmap?>(null) }
+    var displayed by remember(previews, library, photo.id, photo.previewRevision ?: photo, size) { mutableStateOf<Bitmap?>(null) }
     var result by remember(previews, library, photo, size, thumbnail) {
         val cached = previews.cached(library, photo, size, thumbnail)
         val available = cached ?: if (size == PreviewSize.Thumbnail) previews.cachedThumbnail(library, photo) ?: displayed
         else null
         mutableStateOf(PreviewResult(available, loaded = cached != null))
     }
-    LaunchedEffect(previews, library, photo, size, thumbnail, allowLoad) {
+    LaunchedEffect(previews, library, photo, size, thumbnail, allowLoad, localOnly) {
         if (result.loaded || !allowLoad) return@LaunchedEffect
+        if (localOnly) {
+            if (result.image == null) {
+                previews.warmThumbnail(library, photo, compact = thumbnail == ThumbnailSize.Compact)
+                result = PreviewResult(previews.cachedThumbnail(library, photo))
+            }
+            return@LaunchedEffect
+        }
         result = try {
             val loaded = if (retryVisible) retryGalleryPreview { previews.load(library, photo, size, thumbnail) }
                 else previews.load(library, photo, size, thumbnail)

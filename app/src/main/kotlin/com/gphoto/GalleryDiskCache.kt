@@ -187,8 +187,8 @@ internal class GalleryDiskCache(directory: File) {
 
     companion object {
         const val MAX_BYTES = 256 * 1024
-        const val MAX_SNAPSHOT_PHOTOS = 36
-        private const val MAX_SNAPSHOT_BYTES = 128 * 1024
+        const val MAX_SNAPSHOT_PHOTOS = 300
+        private const val MAX_SNAPSHOT_BYTES = 1024 * 1024
         private const val MAX_ENTRIES = 2_500
         private const val DISK_LIMIT = 128L * 1024 * 1024
         private const val TOUCH_INTERVAL_MS = 60_000

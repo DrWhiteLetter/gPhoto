@@ -3,6 +3,7 @@ package com.gphoto
 import android.graphics.BitmapFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.gphoto.core.LibraryPage
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoThumbnail
@@ -22,6 +23,46 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PreviewCacheTest {
+    @Test
+    fun shortFirstPageKeepsCachedPhotosUntilCloudConfirmsChanges() {
+        val old = Photo("edited", null, "image/jpeg", previewRevision = "old")
+        val removed = Photo("removed", null, "image/jpeg", previewRevision = "1")
+        val added = Photo("new", null, "image/jpeg", previewRevision = "1")
+        val edited = Photo("edited", null, "image/jpeg", previewRevision = "new")
+        val initial = PhotoState(screen = Screen.Cloud, cachedGallery = true, startupTail = linkedSetOf(old, removed))
+        val first = initial.withFreshPage(LibraryPage(listOf(added), 1))
+        assertEquals(listOf(added, old, removed), first.page.photos + first.startupTail)
+        assertTrue(first.fillingStartup)
+        val second = first.withFreshPage(LibraryPage(listOf(added, edited), 2))
+        assertEquals(listOf(added, edited, removed), second.page.photos + second.startupTail)
+        val last = second.withFreshPage(LibraryPage(second.page.photos, null))
+        assertTrue(last.startupTail.isEmpty())
+        assertFalse(last.fillingStartup)
+    }
+
+    @Test
+    fun restartKeepsThreeHundredPhotosEvenAfterASingleRecordResponse() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "startup-").toFile()
+        try {
+            val photos = List(303) { Photo("id-$it", "x".repeat(220), "image/jpeg", previewRevision = "1") }
+            val disk = GalleryDiskCache(directory).demo
+            disk.writeSnapshot(GallerySnapshot(0, photos))
+            val restored = requireNotNull(GalleryDiskCache(directory).demo.readSnapshot()).photos
+            assertEquals(photos.take(300).map(Photo::id), restored.map(Photo::id))
+            val first = PhotoState(screen = Screen.Cloud, startupTail = restored.toSet())
+                .withFreshPage(LibraryPage(photos.take(1), 1))
+            assertEquals(299, first.startupTail.size)
+            disk.writeSnapshot(GallerySnapshot(0, first.page.photos + first.startupTail))
+            assertEquals(300, requireNotNull(disk.readSnapshot()).photos.size)
+            val full = first.withFreshPage(LibraryPage(photos.take(300), 300))
+            assertTrue(full.startupTail.isEmpty())
+            assertFalse(full.fillingStartup)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun gridSwitchRetainsPreparedSizesAfterRegularCacheEviction() = runBlocking {
         val demo = DemoLibrary()

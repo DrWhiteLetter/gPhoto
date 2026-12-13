@@ -338,13 +338,18 @@ internal fun Gallery(
             }
         }
     }
+    val fill = state.fillingStartup && state.busy == null && state.feedback == null &&
+        state.selected == null && state.marked.isEmpty() && lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(model, state.page, fill) {
+        if (fill) model.extendStartup(state.page)
+    }
     LaunchedEffect(gridState, model) {
         snapshotFlow {
             val current = latestState
             val layout = gridState.layoutInfo
             val visible = layout.visibleItemsInfo
             val prefetchDistance = (visible.size / 3).coerceIn(3, model.library.pageSize)
-            if (visible.isEmpty() || !current.canAutoLoad || current.busy != null || current.feedback != null ||
+            if (visible.isEmpty() || current.fillingStartup || !current.canAutoLoad || current.busy != null || current.feedback != null ||
                 current.selected != null || current.marked.isNotEmpty() || current.dateTarget != null ||
                 current.newestPending || layout.totalItemsCount != latestEntries.size + current.gridLeadingItems + 1
             ) return@snapshotFlow null
@@ -405,7 +410,7 @@ internal fun Gallery(
                         latestEntries, visible.first().index - current.gridLeadingItems,
                         visible.last().index - current.gridLeadingItems, columns,
                         gridState.lastScrolledBackward, tileWidth, originalAspect,
-                    )
+                    ).filterNot { it.photo in current.startupTail }
                 }
             }.collectLatest { requests ->
                 if (requests.isNotEmpty()) model.previews.preheat(source, requests)
@@ -469,7 +474,7 @@ internal fun Gallery(
                         is GalleryEntry.Media -> GalleryTile(
                             entry.photo, state, model, zoom, originalAspect,
                             thumbnail = entry.photo.galleryThumbnail(tileWidth, originalAspect),
-                            loadPreview = !state.cachedGallery && state.selected == null &&
+                            loadPreview = state.selected == null &&
                                 lifecycle.isAtLeast(Lifecycle.State.RESUMED) && entry.key in visibleKeys.value,
                             returnBounds = onTileBounds.takeIf { entry.key == selectedKey },
                         )
@@ -588,7 +593,7 @@ private fun GalleryTile(
             .clip(RoundedCornerShape(radius))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .combinedClickable(
-                enabled = state.canBrowse && state.selected == null,
+                enabled = state.canBrowse && state.selected == null && photo !in state.startupTail,
                 onClickLabel = stringResource(if (selectionActive) R.string.selection_toggle else R.string.detail),
                 onLongClickLabel = stringResource(R.string.selection_toggle),
                 onLongClick = { model.toggleMarked(photo) },
@@ -600,7 +605,7 @@ private fun GalleryTile(
         Preview(
             model.previews, model.library, photo, PreviewSize.Thumbnail,
             thumbnail = thumbnail, originalAspect = originalAspect, allowLoad = loadPreview,
-            animateAppearance = false, retryVisible = true,
+            animateAppearance = false, retryVisible = true, localOnly = photo in state.startupTail,
         )
         if (photo.isVideo) {
             if (zoom.isOverview) {
