@@ -8,10 +8,12 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -50,15 +52,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.gphoto.core.FailureReason
 import com.gphoto.core.Photo
 import com.gphoto.core.PreviewSize
+import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
@@ -67,7 +70,7 @@ import kotlin.math.roundToInt
 internal enum class GalleryZoom(val tileWidth: Int, val title: Int, val datePattern: String? = null) {
     Large(116, R.string.library_large_tiles),
     Standard(72, R.string.library_standard_tiles),
-    Months(34, R.string.library_month_grid, "yMMM"),
+    Months(30, R.string.library_month_grid, "yMMM"),
     Years(27, R.string.library_year_grid, "y");
 
     val isOverview get() = datePattern != null
@@ -96,20 +99,19 @@ internal fun galleryLookahead(
     fun requests(indices: IntProgression) = indices.asSequence()
         .mapNotNull { (entries[it] as? GalleryEntry.Media)?.photo }
         .filterNot(Photo::isVideo)
-        .take(minOf(columns * 2, 12))
+        .take(minOf(columns * 3, 36))
         .map { ThumbnailRequest(it, it.galleryThumbnail(tileWidth, originalAspect)) }
         .toList()
-    if (backwards) {
-        val previous = requests((first.coerceAtMost(entries.size) - 1) downTo 0)
-        if (previous.isNotEmpty()) return previous
-    }
-    return requests((last + 1).coerceAtLeast(0) until entries.size)
+    val previous = (first.coerceAtMost(entries.size) - 1) downTo 0
+    val next = (last + 1).coerceAtLeast(0) until entries.size
+    val ahead = requests(if (backwards) previous else next)
+    return ahead.ifEmpty { requests(if (backwards) next else previous) }
 }
 
 internal sealed interface GalleryEntry {
     val key: String
 
-    data class Media(val photo: Photo) : GalleryEntry {
+    data class Media(val photo: Photo, val monthLabel: String? = null) : GalleryEntry {
         override val key = photo.galleryKey
     }
 
@@ -121,6 +123,23 @@ internal sealed interface GalleryEntry {
 internal fun Photo.captureYear(zone: ZoneId): Int? =
     metadata.capturedAt?.atZone(zone)?.year?.takeIf { it in 1..9999 }
 
+internal fun List<Photo>.inGalleryOrder(): List<Photo> {
+    val displayOrder = asReversed()
+    var previousDate = Instant.MIN
+    val datesInOrder = displayOrder.all { photo ->
+        val date = photo.metadata.capturedAt ?: return@all true
+        val inOrder = date >= previousDate
+        previousDate = date
+        inOrder
+    }
+    if (datesInOrder) return displayOrder
+
+    // Keep undated objects in their existing slots while sorting dated objects across pages.
+    val dated = displayOrder.filter { it.metadata.capturedAt != null }
+        .sortedBy { it.metadata.capturedAt }.iterator()
+    return displayOrder.map { photo -> if (photo.metadata.capturedAt == null) photo else dated.next() }
+}
+
 internal fun galleryEntries(
     photos: List<Photo>, zoom: GalleryZoom, locale: Locale, zone: ZoneId = ZoneId.systemDefault(),
 ): List<GalleryEntry> {
@@ -131,12 +150,16 @@ internal fun galleryEntries(
         var previousPeriod: Int? = null
         photos.forEach { photo ->
             val date = photo.metadata.capturedAt?.atZone(zone)
+            var monthLabel: String? = null
             if (date != null) {
                 val period = if (groupByYear) date.year else date.year * 12 + date.monthValue
-                if (period != previousPeriod) add(GalleryEntry.Period(photo.id, formatter.format(date)))
+                if (period != previousPeriod) {
+                    val label = formatter.format(date)
+                    if (groupByYear) add(GalleryEntry.Period(photo.id, label)) else monthLabel = label
+                }
                 previousPeriod = period
             }
-            add(GalleryEntry.Media(photo))
+            add(GalleryEntry.Media(photo, monthLabel))
         }
     }
 }
@@ -339,13 +362,10 @@ internal fun Gallery(
                     )
                 }
             }.collectLatest { requests ->
-                if (requests.isNotEmpty()) {
-                    delay(120)
-                    model.previews.preheat(source, requests)
-                }
+                if (requests.isNotEmpty()) model.previews.preheat(source, requests)
             }
         }
-        LazyVerticalGrid(
+        Box(
             modifier = Modifier.fillMaxSize().drawWithContent {
                 val previous = outgoing
                 if (previous != null) {
@@ -364,61 +384,114 @@ internal fun Gallery(
                     drawContent()
                 }
             },
-            state = gridState,
-            userScrollEnabled = selectedKey == null,
-            columns = GridCells.Adaptive(zoom.tileWidth.dp),
-            contentPadding = PaddingValues(horizontal = gap, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(gap),
-            verticalArrangement = Arrangement.spacedBy(gap),
         ) {
-            state.feedback?.takeIf { state.marked.isEmpty() }?.let { feedback ->
-                item(key = "gallery-feedback", span = { GridItemSpan(maxLineSpan) }) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FeedbackCard(feedback)
-                        if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
-                            Button(onClick = model::approve, enabled = state.busy == null) {
-                                Text(stringResource(R.string.approve))
+            LazyVerticalGrid(
+                modifier = Modifier.fillMaxSize(),
+                state = gridState,
+                userScrollEnabled = selectedKey == null,
+                columns = GridCells.Adaptive(zoom.tileWidth.dp),
+                contentPadding = PaddingValues(horizontal = gap, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                state.feedback?.takeIf { state.marked.isEmpty() }?.let { feedback ->
+                    item(key = "gallery-feedback", span = { GridItemSpan(maxLineSpan) }) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FeedbackCard(feedback)
+                            if (feedback.reason == FailureReason.ApprovalRequired || feedback.reason == FailureReason.WebAccess) {
+                                Button(onClick = model::approve, enabled = state.busy == null) {
+                                    Text(stringResource(R.string.approve))
+                                }
                             }
                         }
                     }
                 }
-            }
-            items(
-                entries, key = GalleryEntry::key,
-                span = { GridItemSpan(if (it is GalleryEntry.Period) maxLineSpan else 1) },
-                contentType = {
-                    when (it) {
-                        is GalleryEntry.Period -> "period"
-                        is GalleryEntry.Media -> "media"
+                items(
+                    entries, key = GalleryEntry::key,
+                    span = { GridItemSpan(if (it is GalleryEntry.Period) maxLineSpan else 1) },
+                    contentType = {
+                        when (it) {
+                            is GalleryEntry.Period -> "period"
+                            is GalleryEntry.Media -> "media"
+                        }
+                    },
+                ) { entry ->
+                    when (entry) {
+                        is GalleryEntry.Period -> GalleryDateLabel(entry.label, state.canBrowse && state.marked.isEmpty()) {
+                            onOpenPeriod(entry.firstPhotoId)
+                        }
+                        is GalleryEntry.Media -> GalleryTile(
+                            entry.photo, state, model, zoom, originalAspect,
+                            thumbnail = entry.photo.galleryThumbnail(tileWidth, originalAspect),
+                            loadPreview = !state.cachedGallery && entry.key in visibleKeys.value,
+                            returnBounds = onTileBounds.takeIf { entry.key == selectedKey },
+                        )
                     }
-                },
-            ) { entry ->
-                when (entry) {
-                    is GalleryEntry.Period -> GalleryDateLabel(entry.label, state.canBrowse && state.marked.isEmpty()) {
-                        onOpenPeriod(entry.firstPhotoId)
+                }
+                item(key = GALLERY_FOOTER_KEY, span = { GridItemSpan(maxLineSpan) }) {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                        when {
+                            state.cachedGallery && state.feedback == null -> Unit
+                            state.busy in setOf(Action.DateJump, Action.Search) -> Unit
+                            state.busy != null -> Text(stringResource(state.busy.title))
+                            state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
+                            state.feedback != null -> TextButton(onClick = model::retryGallery) { Text(stringResource(R.string.retry)) }
+                            state.search != null && state.visiblePage.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
+                                Text(stringResource(R.string.load_more))
+                            }
+                            entries.isEmpty() && state.search?.query != null -> Text(stringResource(R.string.library_no_search_matches))
+                            state.search != null -> Unit
+                            entries.isEmpty() -> Text(stringResource(R.string.empty))
+                        }
                     }
-                    is GalleryEntry.Media -> GalleryTile(
-                        entry.photo, state, model, zoom, originalAspect,
-                        thumbnail = entry.photo.galleryThumbnail(tileWidth, originalAspect),
-                        loadPreview = !state.cachedGallery && entry.key in visibleKeys.value,
-                        returnBounds = onTileBounds.takeIf { entry.key == selectedKey },
-                    )
                 }
             }
-            item(key = GALLERY_FOOTER_KEY, span = { GridItemSpan(maxLineSpan) }) {
-                Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                    when {
-                        state.cachedGallery && state.feedback == null -> Unit
-                        state.busy in setOf(Action.DateJump, Action.Search) -> Unit
-                        state.busy != null -> Text(stringResource(state.busy.title))
-                        state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
-                        state.feedback != null -> TextButton(onClick = model::retryGallery) { Text(stringResource(R.string.retry)) }
-                        state.search != null && state.visiblePage.nextCursor != null -> OutlinedButton(onClick = model::nextPage) {
-                            Text(stringResource(R.string.load_more))
-                        }
-                        entries.isEmpty() && state.search?.query != null -> Text(stringResource(R.string.library_no_search_matches))
-                        state.search != null -> Unit
-                        entries.isEmpty() -> Text(stringResource(R.string.empty))
+            if (zoom == GalleryZoom.Months) {
+                MonthLabels(gridState, entries, state.gridLeadingItems, state.canBrowse && state.marked.isEmpty(), onOpenPeriod)
+            }
+        }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun MonthLabels(
+    gridState: LazyGridState, entries: List<GalleryEntry>, leadingItems: Int, enabled: Boolean,
+    onOpenPeriod: (String) -> Unit,
+) {
+    val visibleRows by remember(gridState, entries, leadingItems) {
+        derivedStateOf {
+            gridState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                val entry = entries.getOrNull(item.index - leadingItems) as? GalleryEntry.Media
+                if (entry?.monthLabel != null && item.key == entry.key) item.row to entry else null
+            }.groupBy({ it.first }, { it.second }).values.toList()
+        }
+    }
+    for (row in visibleRows) {
+        key(row.first().key) {
+            FlowRow(
+                Modifier.offset {
+                    val layout = gridState.layoutInfo
+                    val item = layout.visibleItemsInfo.firstOrNull { it.key == row.first().key }
+                    IntOffset(0, (item?.offset?.y ?: -layout.viewportSize.height) + layout.beforeContentPadding)
+                }.padding(start = 8.dp, top = 3.dp, end = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                for (entry in row) {
+                    val shape = RoundedCornerShape(6.dp)
+                    Surface(
+                        modifier = Modifier.scrollable(gridState, Orientation.Vertical, reverseDirection = true)
+                            .clip(shape).clickable(enabled = enabled) { onOpenPeriod(entry.photo.id) },
+                        shape = shape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    ) {
+                        Text(
+                            requireNotNull(entry.monthLabel),
+                            Modifier.semantics { heading() }.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                        )
                     }
                 }
             }

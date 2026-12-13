@@ -1,5 +1,6 @@
 package com.gphoto
 
+import android.graphics.BitmapFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.gphoto.core.Photo
@@ -21,6 +22,49 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PreviewCacheTest {
+    @Test
+    fun genericThumbnailsAreRetainedAndSmallVariantsAreReusedAfterRestart() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "small-preview-test-").toFile()
+        val demo = DemoLibrary()
+        val (existing, new) = demo.page(0).photos
+        val bytes = requireNotNull(demo.preview(existing, PreviewSize.Thumbnail))
+        val requests = AtomicInteger()
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
+                requests.incrementAndGet()
+                return bytes
+            }
+        }
+        try {
+            val disk = GalleryDiskCache(directory).demo
+            disk.writeThumbnail(existing, bytes)
+            val cache = PreviewCache(persistent = { disk })
+            assertNotNull(cache.load(library, existing, PreviewSize.Thumbnail, ThumbnailSize.Compact))
+            assertEquals(0, requests.get())
+            assertNotNull(cache.load(library, new, PreviewSize.Thumbnail, ThumbnailSize.Small))
+            assertEquals(1, requests.get())
+
+            val restartedDisk = GalleryDiskCache(directory).demo
+            restartedDisk.writeThumbnail(existing, byteArrayOf(1, 2, 3), ThumbnailSize.Compact)
+            val restarted = PreviewCache(persistent = { restartedDisk })
+            assertNotNull(restarted.load(library, existing, PreviewSize.Thumbnail, ThumbnailSize.Compact))
+            for ((photo, size) in listOf(existing to ThumbnailSize.Compact, new to ThumbnailSize.Small)) {
+                assertArrayEquals(bytes, restartedDisk.readThumbnail(photo))
+                val compact = requireNotNull(restartedDisk.readThumbnail(photo, size))
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(compact, 0, compact.size, bounds)
+                assertEquals(size.pixels, maxOf(bounds.outWidth, bounds.outHeight))
+                restarted.warmThumbnail(library, photo)
+                assertNotNull(restarted.cached(library, photo, PreviewSize.Thumbnail, size))
+                assertNotNull(restarted.load(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Large))
+            }
+            assertEquals(1, requests.get())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun preheatedThumbnailsAreReusedAtTheSameAndSmallerSizeAfterRestart() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -57,19 +101,58 @@ class PreviewCacheTest {
     }
 
     @Test
-    fun galleryLookaheadSelectsTwoRowsInScrollDirectionAndSkipsVideos() {
-        val entries = (0..20).map { index ->
+    fun galleryLookaheadPrioritizesScrollDirectionAndUsesTheAvailableEdge() {
+        val entries = (0..49).map { index ->
             GalleryEntry.Media(Photo(index.toString(), null, "image/jpeg", isVideo = index == 11))
         }
         val next = galleryLookahead(entries, 6, 10, 3, backwards = false, tileWidth = 133, originalAspect = false)
-        assertEquals((12..17).map(Int::toString), next.map { it.photo.id })
+        assertEquals((12..20).map(Int::toString), next.map { it.photo.id })
         assertTrue(next.all { it.size == ThumbnailSize.Small })
         val previous = galleryLookahead(entries, 6, 10, 3, backwards = true, tileWidth = 90, originalAspect = false)
         assertEquals((5 downTo 0).map(Int::toString), previous.map { it.photo.id })
         assertTrue(previous.all { it.size == ThumbnailSize.Compact })
-        val top = galleryLookahead(entries, 0, 3, 10, backwards = true, tileWidth = 90, originalAspect = false)
+        val top = galleryLookahead(entries, 0, 3, 14, backwards = true, tileWidth = 90, originalAspect = false)
         assertEquals("4", top.first().photo.id)
-        assertEquals(12, top.size)
+        assertEquals(36, top.size)
+        val newest = galleryLookahead(entries, 44, 49, 3, backwards = false, tileWidth = 90, originalAspect = false)
+        assertEquals((43 downTo 35).map(Int::toString), newest.map { it.photo.id })
+    }
+
+    @Test
+    fun twoPrefetchRequestsCanRunWithoutBlockingAVisibleThumbnail() = runBlocking {
+        val demo = DemoLibrary()
+        val bytes = requireNotNull(demo.preview(demo.page(0).photos.first(), PreviewSize.Thumbnail))
+        val firstPair = CompletableDeferred<Unit>()
+        val releasePrefetch = CompletableDeferred<Unit>()
+        val active = AtomicInteger()
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
+                if (photo.id == "visible") return bytes
+                val count = active.incrementAndGet()
+                try {
+                    assertTrue(count <= 2)
+                    if (count == 2) firstPair.complete(Unit)
+                    releasePrefetch.await()
+                    return bytes
+                } finally {
+                    active.decrementAndGet()
+                }
+            }
+        }
+        val cache = PreviewCache()
+        val requests = (1..4).map { index ->
+            ThumbnailRequest(Photo("ahead-$index", null, "image/jpeg"), ThumbnailSize.Small)
+        }
+        val prefetch = async { cache.preheat(library, requests) }
+        try {
+            withTimeout(3_000) { firstPair.await() }
+            val visible = Photo("visible", null, "image/jpeg")
+            assertNotNull(withTimeout(3_000) { cache.load(library, visible, PreviewSize.Thumbnail) })
+        } finally {
+            releasePrefetch.complete(Unit)
+            prefetch.await()
+        }
+        assertTrue(requests.all { cache.cached(library, it.photo, PreviewSize.Thumbnail, it.size) != null })
     }
 
     @Test

@@ -22,6 +22,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -79,6 +80,7 @@ internal class PreviewCache(
     private val details = Pool(previewBudget() / 3, previewBudget() / 3)
     private val lock = Any()
     private val flights = mutableMapOf<Key, Flight>()
+    private val pendingDecodes = Semaphore(8)
     private val downloadSlots = Semaphore(4)
     private val decodeSlots = Semaphore(4)
     private val posterSlot = Semaphore(1)
@@ -97,15 +99,22 @@ internal class PreviewCache(
         ThumbnailSize.entries.asReversed().firstNotNullOfOrNull { cached(library, photo, PreviewSize.Thumbnail, it) }
 
     suspend fun preheat(library: PhotoLibrary, requests: List<ThumbnailRequest>) = preheatSlot.withPermit {
-        for ((photo, size) in requests) {
-            if (photo.isVideo || cached(library, photo, PreviewSize.Thumbnail, size) != null) continue
-            while (downloadSlots.availablePermits < 2) delay(50)
-            try {
-                load(library, photo, PreviewSize.Thumbnail, size)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // A failed lookahead gets a fresh attempt when the photo becomes visible.
+        coroutineScope {
+            repeat(minOf(requests.size, PREHEAT_WORKERS)) { worker ->
+                launch {
+                    for (index in worker until requests.size step PREHEAT_WORKERS) {
+                        val (photo, size) = requests[index]
+                        if (photo.isVideo || cached(library, photo, PreviewSize.Thumbnail, size) != null) continue
+                        while (downloadSlots.availablePermits < 3) delay(25)
+                        try {
+                            load(library, photo, PreviewSize.Thumbnail, size)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // A failed lookahead gets a fresh attempt when the photo becomes visible.
+                        }
+                    }
+                }
             }
         }
     }
@@ -114,7 +123,8 @@ internal class PreviewCache(
         val account = persistent(library) ?: return@withContext
         if (cachedThumbnail(library, photo) != null) return@withContext
         val key = key(library, photo, PreviewSize.Thumbnail)
-        val variants = listOf(key.copy(thumbnail = null)) + ThumbnailSize.entries.asReversed().map { key.copy(thumbnail = it) }
+        val variants = listOf(ThumbnailSize.Small, ThumbnailSize.Compact, null, ThumbnailSize.Standard, ThumbnailSize.Large)
+            .map { key.copy(thumbnail = it) }
         val (retained, bytes) = variants.firstNotNullOfOrNull { candidate ->
             account.readThumbnail(photo, candidate.thumbnail)?.let { candidate to it }
         } ?: return@withContext
@@ -209,13 +219,25 @@ internal class PreviewCache(
         val (library, _, size, thumbnail) = key
         val genericKey = key.copy(thumbnail = null)
         val limit = thumbnail?.pixels ?: 1600
+        val keepSmallVariant = thumbnail == ThumbnailSize.Compact || thumbnail == ThumbnailSize.Small
         val candidates = if (thumbnail == null) listOf(key) else listOf(key, genericKey) +
             ThumbnailSize.entries.filter { it.pixels > limit }.map { key.copy(thumbnail = it) }
-        val stored = candidates.firstNotNullOfOrNull { candidate ->
+        val exact = pool.encoded.get(key)?.let { key to it }
+        val exactOnDisk = if (exact == null && keepSmallVariant && account != null) {
+            account.readThumbnail(photo, thumbnail)?.let { bytes ->
+                val bitmap = decodePreview(bytes, limit, exact = true)
+                if (bitmap == null) account.removeThumbnail(photo, thumbnail)
+                bitmap?.let { bytes to it }
+            }
+        } else null
+        val stored = exact ?: if (exactOnDisk == null) candidates.drop(1).firstNotNullOfOrNull { candidate ->
             pool.encoded.get(candidate)?.let { candidate to it }
-        }
-        val persistentBytes = if (stored == null && account != null) candidates.firstNotNullOfOrNull { candidate ->
-            account.readThumbnail(photo, candidate.thumbnail)?.let { candidate to it }
+        } else null
+        val persistentBytes = exactOnDisk?.let { key to it.first } ?: if (stored == null && account != null) {
+            val diskCandidates = if (keepSmallVariant) candidates.drop(1) else candidates
+            diskCandidates.firstNotNullOfOrNull { candidate ->
+                account.readThumbnail(photo, candidate.thumbnail)?.let { candidate to it }
+            }
         } else null
         val disk = if (stored == null && account == null && thumbnail != null) {
             synchronized(lock) {
@@ -225,7 +247,7 @@ internal class PreviewCache(
         val local = stored ?: persistentBytes ?: disk?.let { (candidate, entry) ->
             readThumbnail(entry.file)?.let { candidate to it }
         }
-        val localBitmap = local?.second?.let { decodePreview(it, limit, exact = thumbnail != null) }
+        val localBitmap = exactOnDisk?.second ?: local?.second?.let { decodePreview(it, limit, exact = thumbnail != null) }
         if (stored != null && localBitmap == null) pool.encoded.remove(stored.first)
         if (persistentBytes != null && localBitmap == null) account?.removeThumbnail(photo, persistentBytes.first.thumbnail)
         if (disk != null && localBitmap == null) {
@@ -234,13 +256,15 @@ internal class PreviewCache(
                 if (diskEntries[diskKey] === diskEntry) forgetDiskEntry(diskKey) else null
             }?.delete()
         }
-        val fetched = if (localBitmap == null) downloadSlots.withPermit {
-            val preview = try {
-                if (thumbnail != null && library is SizedPhotoThumbnails) library.thumbnail(photo, limit)
-                else library.preview(photo, size)?.let { PhotoThumbnail(it) }
-            } catch (failure: AppleFailure) {
-                if (!photo.isVideo || failure.phase != ApplePhase.Media) throw failure
-                null
+        val fetched = if (localBitmap == null) pendingDecodes.withPermit {
+            val preview = downloadSlots.withPermit {
+                try {
+                    if (thumbnail != null && library is SizedPhotoThumbnails) library.thumbnail(photo, limit)
+                    else library.preview(photo, size)?.let { PhotoThumbnail(it) }
+                } catch (failure: AppleFailure) {
+                    if (!photo.isVideo || failure.phase != ApplePhase.Media) throw failure
+                    null
+                }
             }
             preview?.let { it to decodePreview(it.bytes, limit, exact = thumbnail != null) }
         } else null
@@ -257,10 +281,16 @@ internal class PreviewCache(
         val shouldSave = thumbnail != null && localBitmap == null
         val rawBytes = bytes?.takeIf { it.size <= MAX_THUMBNAIL_BYTES }
         val diskKey = if (rawBytes == null) key else sourceKey
-        if (account != null && shouldSave) {
-            val encoded = rawBytes ?: encodeThumbnail(bitmap)
-            if (encoded != null && synchronized(lock) { flights[key] === flight }) {
-                account.writeThumbnail(photo, encoded, diskKey.thumbnail)
+        val saveSmallVariant = keepSmallVariant && sourceKey != key && (!shouldSave || diskKey != key)
+        if (account != null && (shouldSave || saveSmallVariant)) {
+            val resized = if (rawBytes == null || saveSmallVariant) {
+                withContext(Dispatchers.Default) { encodeThumbnail(bitmap) }
+            } else null
+            if (shouldSave && synchronized(lock) { flights[key] === flight }) {
+                (rawBytes ?: resized)?.let { account.writeThumbnail(photo, it, diskKey.thumbnail) }
+            }
+            if (saveSmallVariant && resized != null && synchronized(lock) { flights[key] === flight }) {
+                account.writeThumbnail(photo, resized, thumbnail)
             }
         }
         val staged = if (account == null && shouldSave) {
@@ -381,6 +411,7 @@ internal class PreviewCache(
     companion object {
         const val THUMBNAIL_PREFIX = "gphoto-thumb-"
         private const val MAX_THUMBNAIL_BYTES = 256 * 1024
+        private const val PREHEAT_WORKERS = 2
         private const val MAX_DISK_ENTRIES = 2_500
     }
 }

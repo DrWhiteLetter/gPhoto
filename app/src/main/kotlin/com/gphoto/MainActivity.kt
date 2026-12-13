@@ -123,7 +123,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val browsing = state.search == null
     val photos = remember(rawPhotos, showScreenshots, browsing) {
         val filtered = if (showScreenshots) rawPhotos else rawPhotos.filterNot { it.metadata.isScreenshot }
-        if (browsing) filtered.asReversed() else filtered
+        if (browsing) filtered.inGalleryOrder() else filtered
     }
     val entries = remember(photos, zoom, locale, zone) { galleryEntries(photos, zoom, locale, zone) }
 

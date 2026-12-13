@@ -28,6 +28,67 @@ class PhotoPinchTest {
     private val automation get() = instrumentation.uiAutomation
 
     @Test
+    fun gallerySortsInterleavedMonthsAcrossPagesBeforeAddingHeadings() {
+        fun photo(id: String, date: String? = null) =
+            Photo(id, null, "image/jpeg", metadata = PhotoMetadata(capturedAt = date?.let(Instant::parse)))
+
+        val undated = photo("undated")
+        val earlyOctober = photo("october-early", "2026-10-01T10:00:00Z")
+        val lateOctober = photo("october-late", "2026-10-31T12:00:00Z")
+        val earlyNovember = photo("november-early", "2026-11-01T10:00:00Z")
+        val lateNovember = photo("november-late", "2026-11-30T12:00:00Z")
+        val firstDecember = photo("december-a", "2026-12-01T10:00:00Z")
+        val secondDecember = photo("december-b", "2026-12-01T10:00:00Z")
+        val firstPage = listOf(secondDecember, lateNovember, firstDecember, lateOctober)
+        val nextPage = listOf(earlyNovember, undated, earlyOctober)
+        val ordered = (firstPage + nextPage).inGalleryOrder()
+        val expected = listOf(earlyOctober, undated, lateOctober, earlyNovember, lateNovember, firstDecember, secondDecember)
+        assertEquals(expected, ordered)
+
+        for (zoom in listOf(GalleryZoom.Years, GalleryZoom.Months, GalleryZoom.Standard)) {
+            val entries = galleryEntries(ordered, zoom, Locale.GERMANY, ZoneOffset.UTC)
+            assertEquals(expected, entries.filterIsInstance<GalleryEntry.Media>().map { it.photo })
+            val headings = entries.mapNotNull {
+                when (it) {
+                    is GalleryEntry.Period -> it.firstPhotoId
+                    is GalleryEntry.Media -> if (it.monthLabel != null) it.photo.id else null
+                }
+            }
+            val expectedHeadings = when (zoom) {
+                GalleryZoom.Years -> listOf(earlyOctober.id)
+                GalleryZoom.Months -> listOf(earlyOctober.id, earlyNovember.id, firstDecember.id)
+                else -> emptyList()
+            }
+            assertEquals(expectedHeadings, headings)
+            if (zoom == GalleryZoom.Months) assertEquals(expected.size, entries.size)
+        }
+    }
+
+    @Test
+    fun monthLabelOverlaysThePhotoRowAndOpensItsSectionInAllPhotos() {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            tap(awaitLabel("Months", "Monate"))
+            val label = awaitNode { node ->
+                node.text?.toString()?.let { "2025" in it && it.any(Char::isLetter) } == true
+            }
+            val photo = awaitNode { node ->
+                val bounds = Rect().also(node::getBoundsInScreen)
+                node.contentDescription?.toString()?.endsWith(".jpg") == true &&
+                    bounds.left >= label.right && label.centerY() in bounds.top until bounds.bottom
+            }
+            tap(label)
+            awaitNode { node ->
+                node.contentDescription?.toString() == "gPhoto-18.jpg" &&
+                    Rect().also(node::getBoundsInScreen).width() > photo.width()
+            }
+            assertFalse(visibleNodes().any { it.text?.toString()?.let { text -> "2025" in text && text.any(Char::isLetter) } == true })
+        }
+    }
+
+    @Test
     fun yearGridOnlyAddsHeadingsForDatedPhotosItContains() {
         val photos = listOf(
             Photo(
