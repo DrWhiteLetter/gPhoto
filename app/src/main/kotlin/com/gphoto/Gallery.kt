@@ -86,7 +86,7 @@ internal fun Photo.galleryAspectRatio(): Float {
     return (width.toFloat() / height).coerceIn(0.2f, 5f)
 }
 
-private fun Photo.galleryThumbnail(tileWidth: Int, keepAspect: Boolean): ThumbnailSize {
+internal fun Photo.galleryThumbnail(tileWidth: Int, keepAspect: Boolean): ThumbnailSize {
     val aspect = galleryAspectRatio()
     val factor = if (keepAspect) maxOf(1f, 1f / aspect) else maxOf(aspect, 1f / aspect)
     return ThumbnailSize.forEdge((tileWidth * factor).roundToInt())
@@ -242,7 +242,7 @@ internal fun Gallery(
     state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, zoom: GalleryZoom,
     entries: List<GalleryEntry>, originalAspect: Boolean,
     onTileBounds: (Rect) -> Unit,
-    onZoom: (GalleryZoom, Offset, Offset) -> Unit,
+    onZoom: suspend (GalleryZoom, Offset, Offset) -> Unit,
     onOpenPeriod: (String) -> Unit,
 ) {
     val latestState by rememberUpdatedState(state)
@@ -274,8 +274,8 @@ internal fun Gallery(
             blend = 0f
             outgoing = current
             transform = IdleGalleryTransform
-            onZoom(target, current.origin, current.focus)
             scope.launch {
+                onZoom(target, current.origin, current.focus)
                 withFrameNanos { }
                 animate(0f, 1f, animationSpec = tween(220, easing = FastOutSlowInEasing)) { value, _ -> blend = value }
                 outgoing = null
@@ -553,6 +553,7 @@ private fun GalleryTile(
         Preview(
             model.previews, model.library, photo, PreviewSize.Thumbnail,
             thumbnail = thumbnail, originalAspect = originalAspect, allowLoad = loadPreview,
+            animateAppearance = false,
         )
         if (photo.isVideo) {
             if (zoom.isOverview) {

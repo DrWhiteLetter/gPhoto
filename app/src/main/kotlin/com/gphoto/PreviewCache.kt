@@ -79,6 +79,10 @@ internal class PreviewCache(
     private val thumbnails = Pool(maxBytes, encodedMaxBytes)
     private val details = Pool(previewBudget() / 3, previewBudget() / 3)
     private val lock = Any()
+    private val switchBitmaps = object : LruCache<Key, Bitmap>((maxBytes / 4).coerceIn(1, 8 * 1024 * 1024)) {
+        override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
+    }
+    private var switchKeys = emptySet<Key>()
     private val flights = mutableMapOf<Key, Flight>()
     private val pendingDecodes = Semaphore(8)
     private val downloadSlots = Semaphore(4)
@@ -93,19 +97,62 @@ internal class PreviewCache(
 
     fun cached(
         library: PhotoLibrary, photo: Photo, size: PreviewSize, thumbnail: ThumbnailSize = ThumbnailSize.Standard,
-    ): Bitmap? = pool(size).bitmaps.get(key(library, photo, size, thumbnail))
+    ): Bitmap? = cached(key(library, photo, size, thumbnail))
+
+    private fun cached(key: Key): Bitmap? = switchBitmaps.get(key) ?: pool(key.size).bitmaps.get(key)
 
     fun cachedThumbnail(library: PhotoLibrary, photo: Photo): Bitmap? =
         ThumbnailSize.entries.asReversed().firstNotNullOfOrNull { cached(library, photo, PreviewSize.Thumbnail, it) }
 
+    fun retainViewport(library: PhotoLibrary, photos: List<Photo>) = synchronized(lock) {
+        switchKeys = photos.take(48).flatMap { photo ->
+            ThumbnailSize.entries.map { key(library, photo, PreviewSize.Thumbnail, it) }
+        }.toSet()
+        switchBitmaps.snapshot().keys.filterNot { it in switchKeys }.forEach(switchBitmaps::remove)
+        for (key in switchKeys) thumbnails.bitmaps.get(key)?.let { switchBitmaps.put(key, it) }
+    }
+
+    suspend fun prepareGridSwitch(library: PhotoLibrary, requests: List<ThumbnailRequest>) = withContext(Dispatchers.Default) {
+        for ((photo, size) in requests) {
+            currentCoroutineContext().ensureActive()
+            val key = key(library, photo, PreviewSize.Thumbnail, size)
+            if (synchronized(lock) { key !in switchKeys || cached(key) != null }) continue
+            val source = cachedThumbnail(library, photo) ?: continue
+            val edge = maxOf(source.width, source.height)
+            if (edge < size.pixels) continue
+            val scale = size.pixels.toFloat() / edge
+            val resized = if (edge == size.pixels) source else Bitmap.createScaledBitmap(
+                source, (source.width * scale).roundToInt().coerceAtLeast(1),
+                (source.height * scale).roundToInt().coerceAtLeast(1), true,
+            )
+            synchronized(lock) {
+                if (key in switchKeys && cached(key) == null) switchBitmaps.put(key, resized)
+            }
+        }
+    }
+
     suspend fun preheat(library: PhotoLibrary, requests: List<ThumbnailRequest>) = preheatSlot.withPermit {
+        loadPreviewBatch(library, requests, reserveVisibleSlots = true)
+    }
+
+    suspend fun prepareGridSwitchWindow(library: PhotoLibrary, requests: List<ThumbnailRequest>) {
+        prepareGridSwitch(library, requests)
+        val missing = requests.filter { cachedThumbnail(library, it.photo) == null }.take(24)
+        loadPreviewBatch(library, missing, reserveVisibleSlots = false)
+    }
+
+    private suspend fun loadPreviewBatch(
+        library: PhotoLibrary, requests: List<ThumbnailRequest>, reserveVisibleSlots: Boolean,
+    ) {
         coroutineScope {
             repeat(minOf(requests.size, PREHEAT_WORKERS)) { worker ->
                 launch {
                     for (index in worker until requests.size step PREHEAT_WORKERS) {
                         val (photo, size) = requests[index]
                         if (photo.isVideo || cached(library, photo, PreviewSize.Thumbnail, size) != null) continue
-                        while (downloadSlots.availablePermits < 3) delay(25)
+                        if (reserveVisibleSlots) {
+                            while (downloadSlots.availablePermits < 3) delay(25)
+                        }
                         try {
                             load(library, photo, PreviewSize.Thumbnail, size)
                         } catch (cancelled: CancellationException) {
@@ -142,7 +189,7 @@ internal class PreviewCache(
         val account = if (size == PreviewSize.Thumbnail && photo.previewRevision != null) persistent(library) else null
         val pool = pool(size)
         val flight = synchronized(lock) {
-            pool.bitmaps.get(key)?.let { return it }
+            cached(key)?.let { return it }
             flights.getOrPut(key) {
                 val entry = Flight()
                 entry.task = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
@@ -182,7 +229,9 @@ internal class PreviewCache(
                 flights.remove(key)?.task?.cancel()
                 pool(key.size).bitmaps.remove(key)
                 pool(key.size).encoded.remove(key)
+                switchBitmaps.remove(key)
             }
+            switchKeys = switchKeys - variants.toSet()
             variants.mapNotNull(::forgetDiskEntry)
         }
         deleteFiles(files)
@@ -192,6 +241,8 @@ internal class PreviewCache(
         val files = synchronized(lock) {
             val tasks = flights.values.map(Flight::task)
             flights.clear()
+            switchKeys = emptySet()
+            switchBitmaps.evictAll()
             tasks.forEach { it.cancel() }
             listOf(thumbnails, details).forEach {
                 it.bitmaps.evictAll()
@@ -303,6 +354,7 @@ internal class PreviewCache(
                 if (flights[key] !== flight) return null
                 if (bytes != null && bytes.size <= pool.encoded.maxSize()) pool.encoded.put(sourceKey, bytes)
                 pool.bitmaps.put(key, bitmap)
+                if (key in switchKeys) switchBitmaps.put(key, bitmap)
                 if (staged == null) emptyList() else {
                     val evicted = storeDiskEntry(diskKey, staged)
                     committed = true

@@ -23,6 +23,37 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PreviewCacheTest {
     @Test
+    fun gridSwitchRetainsPreparedSizesAfterRegularCacheEviction() = runBlocking {
+        val demo = DemoLibrary()
+        val photo = demo.page(0).photos.first()
+        val bytes = requireNotNull(demo.preview(photo, PreviewSize.Thumbnail))
+        val requests = AtomicInteger()
+        val library = object : PhotoLibrary by demo {
+            override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
+                requests.incrementAndGet()
+                return bytes
+            }
+        }
+        val cache = PreviewCache(maxBytes = 2 * 1024 * 1024)
+        cache.retainViewport(library, listOf(photo))
+        val standard = requireNotNull(cache.load(library, photo, PreviewSize.Thumbnail))
+        val smallSizes = listOf(ThumbnailSize.Compact, ThumbnailSize.Small)
+        cache.prepareGridSwitch(library, smallSizes.map { ThumbnailRequest(photo, it) })
+        assertEquals(1, requests.get())
+        repeat(9) { index ->
+            cache.load(library, Photo("other-$index", null, "image/jpeg"), PreviewSize.Thumbnail)
+        }
+        assertSame(standard, cache.cached(library, photo, PreviewSize.Thumbnail))
+        for (size in smallSizes) {
+            val bitmap = requireNotNull(cache.cached(library, photo, PreviewSize.Thumbnail, size))
+            assertEquals(size.pixels, maxOf(bitmap.width, bitmap.height))
+        }
+        cache.retainViewport(library, emptyList())
+        assertNull(cache.cached(library, photo, PreviewSize.Thumbnail))
+        assertNull(cache.cached(library, photo, PreviewSize.Thumbnail, ThumbnailSize.Compact))
+    }
+
+    @Test
     fun genericThumbnailsAreRetainedAndSmallVariantsAreReusedAfterRestart() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "small-preview-test-").toFile()

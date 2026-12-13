@@ -89,3 +89,9 @@ Quellcode [MainActivity.kt](app/src/main/kotlin/com/gphoto/MainActivity.kt), [Li
 - In **Monate** liegt die Monatsmarke über der entsprechenden Fotoreihe. Beim Monatswechsel bleiben die Rasterplätze durchgehend mit Fotos belegt. Die Monatsansicht verwendet quadratische Kacheln mit adaptiver Spaltenzahl und 30 dp Mindestbreite. Die Option **Original-Seitenverhältnis** gilt auch hier. Die Marken verwenden die gPhoto-Farben.
 
 Quellcode [Gallery.kt](app/src/main/kotlin/com/gphoto/Gallery.kt), [MainActivity.kt](app/src/main/kotlin/com/gphoto/MainActivity.kt), [PreviewCache.kt](app/src/main/kotlin/com/gphoto/PreviewCache.kt).
+
+## Änderungen in 0.1.23
+
+- Beim Wechsel zwischen **Jahre**, **Monate** und **Alle** bleibt das bisherige Raster kurz sichtbar, während gPhoto den neuen Ausschnitt vorbereitet. Bei Zeitüberschreitung wechselt das Raster mit den verfügbaren Vorschauen.
+- Bereits sichtbare Miniaturen können beim Größenwechsel direkt wiederverwendet werden. Das Raster tauscht sie ohne erneutes Einblenden gegen die passende Größe aus.
+- Ein begrenzter Arbeitsspeicherbereich hält die vorbereiteten Größen der zuletzt sichtbaren Fotos bereit. Die bisherigen Regeln für die Position zum neuesten Rand und für den Fotoanker beim Ansichtswechsel gelten weiter.
