@@ -77,6 +77,8 @@
     <string name="library_jump">Zu Datum springen</string>
     <string name="library_jump_confirm">Springen</string>
     <string name="library_jumping">Zeitraum wird gesucht …</string>
+    <string name="library_loading_older">Ältere Fotos werden geladen …</string>
+    <string name="library_oldest">Älteste Fotos erreicht</string>
     <string name="library_loading">Objekte werden geladen …</string>
     <string name="library_no_date_matches">Keine Fotos oder Videos in diesem Zeitraum.</string>
     <string name="library_search">Suchen</string>

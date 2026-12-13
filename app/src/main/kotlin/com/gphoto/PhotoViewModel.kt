@@ -357,6 +357,7 @@ internal class PhotoViewModel(application: Application, saved: SavedStateHandle)
         val current = state.value
         val dateRequest = current.dateRequest
         when (current.feedback?.action) {
+            Action.Prefetch -> work(Action.Prefetch) { loadPage() }
             Action.NewerPage -> loadNewerPage()
             Action.DateJump -> if (dateRequest != null) jumpTo(dateRequest) else nextPage()
             else -> nextPage()

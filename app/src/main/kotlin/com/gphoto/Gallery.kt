@@ -46,11 +46,15 @@ import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -64,6 +68,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
@@ -78,6 +83,7 @@ internal enum class GalleryZoom(val tileWidth: Int, val title: Int, val datePatt
     val isOverview get() = datePattern != null
 }
 
+private const val PERIOD_KEY_PREFIX = "period:"
 private const val PHOTO_KEY_PREFIX = "photo:"
 private const val GALLERY_FOOTER_KEY = "gallery-footer"
 internal val Photo.galleryKey get() = PHOTO_KEY_PREFIX + id
@@ -117,8 +123,8 @@ internal sealed interface GalleryEntry {
         override val key = photo.galleryKey
     }
 
-    data class Period(val firstPhotoId: String, val label: String) : GalleryEntry {
-        override val key = "period:$firstPhotoId"
+    data class Period(val year: Int, val firstPhotoId: String, val label: String) : GalleryEntry {
+        override val key = PERIOD_KEY_PREFIX + year
     }
 }
 
@@ -200,7 +206,7 @@ internal fun galleryEntries(
                 val period = if (groupByYear) date.year else date.year * 12 + date.monthValue
                 if (period != previousPeriod) {
                     val label = formatter.format(date)
-                    if (groupByYear) add(GalleryEntry.Period(photo.id, label)) else monthLabel = label
+                    if (groupByYear) add(GalleryEntry.Period(date.year, photo.id, label)) else monthLabel = label
                 }
                 previousPeriod = period
             }
@@ -282,6 +288,17 @@ private fun Modifier.galleryPinch(
     }
 }
 
+// Several pages can fit in a single year viewport. A new cursor alone must not
+// trigger another fetch once the grid is scrollable.
+private class YearPaging : NestedScrollConnection {
+    var allowOlder by mutableStateOf(true)
+
+    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+        if (available.y > 0f && source == NestedScrollSource.UserInput) allowOlder = true
+        return Offset.Zero
+    }
+}
+
 @Composable
 internal fun Gallery(
     state: PhotoState, model: PhotoViewModel, gridState: LazyGridState, zoom: GalleryZoom,
@@ -338,12 +355,33 @@ internal fun Gallery(
             }
         }
     }
+    val years = zoom == GalleryZoom.Years && state.search == null
+    val paging = remember(gridState, zoom, state.dateTarget) { YearPaging() }
+    if (years && !state.newestPending && state.dateTarget == null && state.feedback == null) {
+        SideEffect {
+            val layout = gridState.layoutInfo
+            // A year heading stays at the start of its section when older photos arrive.
+            // Anchor its first visible photo instead, before Compose measures the new rows.
+            if (layout.totalItemsCount > entries.size) return@SideEffect
+            val visible = layout.visibleItemsInfo
+            if ((visible.firstOrNull()?.key as? String)?.startsWith(PERIOD_KEY_PREFIX) != true) return@SideEffect
+            val anchor = visible.galleryAnchor(Offset.Unspecified) ?: return@SideEffect
+            val index = entries.indexOfFirst { it.key == anchor.key }
+            if (index <= anchor.index) return@SideEffect
+            if (!gridState.canScrollBackward && !gridState.canScrollForward) {
+                // The first page to overflow a short grid must keep the newest photos visible.
+                gridState.requestScrollToItem(entries.size)
+            } else {
+                gridState.requestScrollToItem(index, -anchor.offset.y)
+            }
+        }
+    }
     val fill = state.fillingStartup && state.busy == null && state.feedback == null &&
         state.selected == null && state.marked.isEmpty() && lifecycle.isAtLeast(Lifecycle.State.RESUMED)
     LaunchedEffect(model, state.page, fill) {
         if (fill) model.extendStartup(state.page)
     }
-    LaunchedEffect(gridState, model) {
+    LaunchedEffect(gridState, model, paging) {
         snapshotFlow {
             val current = latestState
             val layout = gridState.layoutInfo
@@ -360,7 +398,10 @@ internal fun Gallery(
             if (current.search != null) {
                 current.visiblePage.nextCursor?.takeIf { nearEnd }?.let { false to it }
             } else {
-                val older = current.page.nextCursor?.takeIf { first <= current.gridLeadingItems + prefetchDistance }
+                val older = current.page.nextCursor?.takeIf {
+                    first <= current.gridLeadingItems + prefetchDistance &&
+                        (!years || paging.allowOlder || (!gridState.canScrollForward && !gridState.canScrollBackward))
+                }
                 val newer = current.pageStart.takeIf { current.hasNewerPhotos && nearEnd }
                 when {
                     newer != null && (older == null || gridState.lastScrolledForward) -> true to newer
@@ -369,7 +410,10 @@ internal fun Gallery(
                 }
             }
         }.filterNotNull().collect { (newer, cursor) ->
-            if (newer) model.loadNewer(cursor) else model.loadNearEnd(cursor)
+            if (newer) model.loadNewer(cursor) else {
+                if (years) paging.allowOlder = false
+                model.loadNearEnd(cursor)
+            }
         }
     }
     val selectedKey = state.selected?.galleryKey
@@ -437,7 +481,7 @@ internal fun Gallery(
             },
         ) {
             LazyVerticalGrid(
-                modifier = Modifier.fillMaxSize(),
+                modifier = if (years) Modifier.fillMaxSize().nestedScroll(paging) else Modifier.fillMaxSize(),
                 state = gridState,
                 userScrollEnabled = selectedKey == null,
                 columns = GridCells.Adaptive(zoom.tileWidth.dp),
@@ -453,6 +497,8 @@ internal fun Gallery(
                                 Button(onClick = model::approve, enabled = state.busy == null) {
                                     Text(stringResource(R.string.approve))
                                 }
+                            } else if (feedback.action == Action.Prefetch) {
+                                TextButton(onClick = model::retryGallery) { Text(stringResource(R.string.retry)) }
                             }
                         }
                     }
@@ -484,7 +530,7 @@ internal fun Gallery(
                     Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
                         when {
                             state.cachedGallery && state.feedback == null -> Unit
-                            state.busy in setOf(Action.DateJump, Action.Search) -> Unit
+                            state.busy in setOf(Action.DateJump, Action.Search, Action.Prefetch) -> Unit
                             state.busy != null -> Text(stringResource(state.busy.title))
                             state.feedback?.reason in setOf(FailureReason.ApprovalRequired, FailureReason.WebAccess) -> Unit
                             state.feedback != null -> TextButton(onClick = model::retryGallery) { Text(stringResource(R.string.retry)) }
@@ -501,6 +547,71 @@ internal fun Gallery(
             if (zoom == GalleryZoom.Months) {
                 MonthLabels(gridState, entries, state.gridLeadingItems, state.canBrowse && state.marked.isEmpty(), onOpenPeriod)
             }
+        }
+        if (state.search == null && state.selected == null && state.marked.isEmpty() &&
+            !state.newestPending && entries.isNotEmpty() && lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
+            OlderPhotosStatus(
+                gridState, state, fill, model::retryGallery,
+                Modifier.align(Alignment.TopCenter).padding(top = 6.dp),
+            )
+        }
+    }
+}
+
+// Keep the indicator outside the lazy grid so its appearance never moves the photo anchor.
+@Composable
+private fun OlderPhotosStatus(
+    grid: LazyGridState, state: PhotoState, filling: Boolean, retry: () -> Unit, modifier: Modifier,
+) {
+    val atTop = !grid.canScrollBackward && (grid.canScrollForward || grid.lastScrolledBackward)
+    val feedback = state.feedback
+    if (feedback != null) {
+        // Stable photo keys can leave the error row just above the viewport.
+        val errorJustAbove by remember(grid) { derivedStateOf { grid.firstVisibleItemIndex == 1 } }
+        if (feedback.action == Action.Prefetch && feedback.reason != FailureReason.ApprovalRequired &&
+            feedback.reason != FailureReason.WebAccess && errorJustAbove
+        ) {
+            FilledTonalButton(onClick = retry, modifier = modifier) { Text(stringResource(R.string.retry)) }
+        }
+        return
+    }
+    if (!atTop || state.cachedGallery) return
+    val loading = state.busy == Action.Prefetch || filling
+    if (!loading && (state.busy != null || state.page.nextCursor != null)) return
+
+    var visible by remember(loading) { mutableStateOf(false) }
+    var showText by remember(loading) { mutableStateOf(false) }
+    LaunchedEffect(loading) {
+        delay(150)
+        visible = true
+        if (loading) {
+            delay(850)
+            showText = true
+        } else {
+            delay(2000)
+            visible = false
+        }
+    }
+    if (!visible) return
+    Row(
+        modifier.background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f), RoundedCornerShape(24.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (loading) {
+            val label = stringResource(R.string.library_loading_older)
+            CircularProgressIndicator(
+                modifier = Modifier.size(22.dp).semantics { if (!showText) contentDescription = label },
+                strokeWidth = 2.dp,
+            )
+        }
+        if (showText || !loading) {
+            Text(
+                stringResource(if (loading) R.string.library_loading_older else R.string.library_oldest),
+                color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium,
+            )
         }
     }
 }

@@ -77,6 +77,8 @@
     <string name="library_jump">Jump to date</string>
     <string name="library_jump_confirm">Jump</string>
     <string name="library_jumping">Finding date…</string>
+    <string name="library_loading_older">Loading older photos…</string>
+    <string name="library_oldest">Oldest photos reached</string>
     <string name="library_loading">Loading items…</string>
     <string name="library_no_date_matches">No photos or videos in this period.</string>
     <string name="library_search">Search</string>

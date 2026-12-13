@@ -7,10 +7,18 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.accessibilityservice.AccessibilityService
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.gphoto.core.LibraryPage
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoMetadata
 import java.io.File
@@ -26,6 +34,82 @@ import org.junit.runner.RunWith
 class PhotoPinchTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val automation get() = instrumentation.uiAutomation
+
+    @Test
+    fun prependingWithinTheSameYearKeepsThePhotoBelowTheHeadingInPlace() {
+        checkYearPrepend(initialCount = 60) { prepend ->
+            val anchor = awaitLabel("tile-13")
+            prepend()
+            awaitLabel("tile-12")
+            assertEquals(anchor.top, awaitLabel("tile-13").top)
+        }
+    }
+
+    @Test
+    fun shortYearGridKeepsNewestPhotoWhenItFirstBecomesScrollable() {
+        checkYearPrepend(initialCount = 8) { prepend ->
+            awaitLabel("tile-72")
+            prepend()
+            awaitLabel("tile-64")
+            awaitLabel("tile-72")
+        }
+    }
+
+    private fun checkYearPrepend(initialCount: Int, check: (() -> Unit) -> Unit) {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        val metadata = PhotoMetadata(capturedAt = Instant.parse("2025-01-01T00:00:00Z"))
+        val photos = (1..72).map { Photo("demo-$it", "tile-$it", "image/jpeg", metadata = metadata) }
+        val state = mutableStateOf(PhotoState(screen = Screen.Demo, page = LibraryPage(photos.takeLast(initialCount), initialCount.toLong()),
+            autoFillAllowed = false))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[PhotoViewModel::class.java]
+                activity.setContent {
+                    val current = state.value
+                    Box(Modifier.size(120.dp, 240.dp)) {
+                        Gallery(current, model, rememberLazyGridState(), GalleryZoom.Years,
+                            galleryEntries(current.page.photos, GalleryZoom.Years, Locale.GERMANY, ZoneOffset.UTC),
+                            false, {}, { _, _, _ -> }, {})
+                    }
+                }
+            }
+            awaitNode { it.text?.toString() == "2025" }
+            check {
+                scenario.onActivity { state.value = state.value.copy(page = LibraryPage(photos, 72)) }
+            }
+        }
+    }
+
+    @Test
+    fun waitingForOlderPhotosKeepsTheAnchorAndClearsAfterPrependingRows() {
+        val context = instrumentation.targetContext
+        assumeFalse(File(context.noBackupFilesDir, "session-apple-photos").exists())
+        val photos = (1..72).map { Photo("demo-$it", "tile-$it", "image/jpeg") }
+        val state = mutableStateOf(PhotoState(screen = Screen.Demo, page = LibraryPage(photos.drop(12), 60),
+            autoFillAllowed = false))
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            openDemo(scenario)
+            scenario.onActivity { activity ->
+                val model = ViewModelProvider(activity)[PhotoViewModel::class.java]
+                activity.setContent {
+                    val current = state.value
+                    Gallery(current, model, rememberLazyGridState(), GalleryZoom.Large,
+                        current.page.photos.map { GalleryEntry.Media(it) }, false, {}, { _, _, _ -> }, {})
+                }
+            }
+            val anchor = awaitLabel("tile-13")
+            scenario.onActivity { state.value = state.value.copy(busy = Action.Prefetch) }
+            val message = context.getString(R.string.library_loading_older)
+            awaitNode { it.text?.toString() == message }
+            assertEquals(anchor, awaitLabel("tile-13"))
+            scenario.onActivity { state.value = state.value.copy(page = LibraryPage(photos, 72), busy = null) }
+            instrumentation.waitForIdleSync()
+            assertEquals(anchor, awaitLabel("tile-13"))
+            assertFalse(visibleNodes().any { it.text?.toString() == message || it.contentDescription?.toString() == message })
+        }
+    }
 
     @Test
     fun positioningAndRenderingShareEntriesUntilTheSnapshotChanges() {
