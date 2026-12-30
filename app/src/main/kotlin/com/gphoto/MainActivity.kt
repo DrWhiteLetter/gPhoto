@@ -18,6 +18,7 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -100,6 +101,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND) photos.previews.trimMemory()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         photos.receivePhotos(intent)
@@ -126,18 +132,19 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
     val locale = LocalConfiguration.current.locales[0]
     val zone = ZoneId.systemDefault()
     val livePhotos = state.visiblePage.photos
-    val rawPhotos = remember(livePhotos, state.startupTail, state.search == null) {
-        if (state.search == null && state.startupTail.isNotEmpty()) livePhotos + state.startupTail else livePhotos
-    }
     val showScreenshots = !hideScreenshots || state.search?.query?.media == MediaFilter.Screenshots
     val browsing = state.search == null
-    val photos = remember(rawPhotos, showScreenshots, browsing) {
-        val filtered = if (showScreenshots) rawPhotos else rawPhotos.filterNot { it.metadata.isScreenshot }
+    val photos = remember(livePhotos, showScreenshots, browsing) {
+        val filtered = if (showScreenshots) livePhotos else livePhotos.filterNot { it.metadata.isScreenshot }
         if (browsing) filtered.inGalleryOrder() else filtered
     }
     val projection = remember(photos, locale, zone) { GalleryProjection(photos, locale, zone) }
     val currentProjection by rememberUpdatedState(projection)
     val entries = projection.entries(zoom)
+
+    LaunchedEffect(libraryGridState, model) {
+        libraryGridState.interactionSource.interactions.collect { if (it is DragInteraction.Start) model.noteScroll() }
+    }
 
     fun anchorPhoto(photoId: String, targetZoom: GalleryZoom) {
         val targetEntries = projection.entries(targetZoom)
@@ -440,7 +447,7 @@ private fun PhotoApp(model: PhotoViewModel, window: Window, darkTheme: Boolean) 
                 }
             }
             PhotoViewer(
-                state = state, photos = if (state.startupTail.isEmpty()) photos else photos.filterNot { it in state.startupTail },
+                state = state, photos = remember(photos, selected.id, state.confirmations) { photos.confirmedAround(selected.id) },
                 selected = selected, library = model.library, previews = model.previews,
                 darkTheme = darkTheme,
                 onSelect = model::select,
@@ -555,7 +562,7 @@ private fun LibraryHeader(
     onGridZoom: (GalleryZoom) -> Unit, onOriginalAspect: () -> Unit, onHideScreenshots: () -> Unit, onSearch: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
-    val count = state.page.photos.size + state.startupTail.size
+    val count = state.page.photos.size
     val locale = LocalConfiguration.current.locales[0]
     val countText = remember(count, locale) { NumberFormat.getIntegerInstance(locale).format(count) }
 
@@ -697,13 +704,11 @@ internal fun Preview(
     }
     LaunchedEffect(previews, library, photo, size, thumbnail, allowLoad, localOnly) {
         if (result.loaded || !allowLoad) return@LaunchedEffect
-        if (localOnly) {
-            if (result.image == null) {
-                previews.warmThumbnail(library, photo, compact = thumbnail == ThumbnailSize.Compact)
-                result = PreviewResult(previews.cachedThumbnail(library, photo))
-            }
-            return@LaunchedEffect
+        if (size == PreviewSize.Thumbnail && result.image == null) {
+            // Any local size is better than an empty tile while the matching one is on its way.
+            previews.localThumbnail(library, photo, thumbnail, onlySmaller = !localOnly)?.let { result = PreviewResult(it) }
         }
+        if (localOnly) return@LaunchedEffect
         result = try {
             val loaded = if (retryVisible) retryGalleryPreview { previews.load(library, photo, size, thumbnail) }
                 else previews.load(library, photo, size, thumbnail)

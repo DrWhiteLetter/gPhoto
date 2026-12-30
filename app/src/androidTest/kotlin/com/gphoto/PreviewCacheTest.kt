@@ -3,7 +3,6 @@ package com.gphoto
 import android.graphics.BitmapFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.gphoto.core.LibraryPage
 import com.gphoto.core.Photo
 import com.gphoto.core.PhotoLibrary
 import com.gphoto.core.PhotoThumbnail
@@ -23,46 +22,6 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PreviewCacheTest {
-    @Test
-    fun shortFirstPageKeepsCachedPhotosUntilCloudConfirmsChanges() {
-        val old = Photo("edited", null, "image/jpeg", previewRevision = "old")
-        val removed = Photo("removed", null, "image/jpeg", previewRevision = "1")
-        val added = Photo("new", null, "image/jpeg", previewRevision = "1")
-        val edited = Photo("edited", null, "image/jpeg", previewRevision = "new")
-        val initial = PhotoState(screen = Screen.Cloud, cachedGallery = true, startupTail = linkedSetOf(old, removed))
-        val first = initial.withFreshPage(LibraryPage(listOf(added), 1))
-        assertEquals(listOf(added, old, removed), first.page.photos + first.startupTail)
-        assertTrue(first.fillingStartup)
-        val second = first.withFreshPage(LibraryPage(listOf(added, edited), 2))
-        assertEquals(listOf(added, edited, removed), second.page.photos + second.startupTail)
-        val last = second.withFreshPage(LibraryPage(second.page.photos, null))
-        assertTrue(last.startupTail.isEmpty())
-        assertFalse(last.fillingStartup)
-    }
-
-    @Test
-    fun restartKeepsThreeHundredPhotosEvenAfterASingleRecordResponse() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "startup-").toFile()
-        try {
-            val photos = List(303) { Photo("id-$it", "x".repeat(220), "image/jpeg", previewRevision = "1") }
-            val disk = GalleryDiskCache(directory).demo
-            disk.writeSnapshot(GallerySnapshot(0, photos))
-            val restored = requireNotNull(GalleryDiskCache(directory).demo.readSnapshot()).photos
-            assertEquals(photos.take(300).map(Photo::id), restored.map(Photo::id))
-            val first = PhotoState(screen = Screen.Cloud, startupTail = restored.toSet())
-                .withFreshPage(LibraryPage(photos.take(1), 1))
-            assertEquals(299, first.startupTail.size)
-            disk.writeSnapshot(GallerySnapshot(0, first.page.photos + first.startupTail))
-            assertEquals(300, requireNotNull(disk.readSnapshot()).photos.size)
-            val full = first.withFreshPage(LibraryPage(photos.take(300), 300))
-            assertTrue(full.startupTail.isEmpty())
-            assertFalse(full.fillingStartup)
-        } finally {
-            directory.deleteRecursively()
-        }
-    }
-
     @Test
     fun gridSwitchRetainsPreparedSizesAfterRegularCacheEviction() = runBlocking {
         val demo = DemoLibrary()
@@ -234,10 +193,10 @@ class PreviewCacheTest {
     }
 
     @Test
-    fun twoPrefetchRequestsCanRunWithoutBlockingAVisibleThumbnail() = runBlocking {
+    fun prefetchRequestsLeaveRoomForAVisibleThumbnail() = runBlocking {
         val demo = DemoLibrary()
         val bytes = requireNotNull(demo.preview(demo.page(0).photos.first(), PreviewSize.Thumbnail))
-        val firstPair = CompletableDeferred<Unit>()
+        val prefetching = CompletableDeferred<Unit>()
         val releasePrefetch = CompletableDeferred<Unit>()
         val active = AtomicInteger()
         val library = object : PhotoLibrary by demo {
@@ -245,8 +204,8 @@ class PreviewCacheTest {
                 if (photo.id == "visible") return bytes
                 val count = active.incrementAndGet()
                 try {
-                    assertTrue(count <= 2)
-                    if (count == 2) firstPair.complete(Unit)
+                    assertTrue(count <= 4)
+                    if (count == 4) prefetching.complete(Unit)
                     releasePrefetch.await()
                     return bytes
                 } finally {
@@ -255,12 +214,12 @@ class PreviewCacheTest {
             }
         }
         val cache = PreviewCache()
-        val requests = (1..4).map { index ->
+        val requests = (1..8).map { index ->
             ThumbnailRequest(Photo("ahead-$index", null, "image/jpeg"), ThumbnailSize.Small)
         }
         val prefetch = async { cache.preheat(library, requests) }
         try {
-            withTimeout(3_000) { firstPair.await() }
+            withTimeout(3_000) { prefetching.await() }
             val visible = Photo("visible", null, "image/jpeg")
             assertNotNull(withTimeout(3_000) { cache.load(library, visible, PreviewSize.Thumbnail) })
         } finally {
@@ -282,7 +241,7 @@ class PreviewCacheTest {
         val calls = AtomicInteger()
         val library = object : PhotoLibrary by demo {
             override suspend fun preview(photo: Photo, size: PreviewSize): ByteArray {
-                if (calls.incrementAndGet() == 4) downloadsStarted.complete(Unit)
+                if (calls.incrementAndGet() == 8) downloadsStarted.complete(Unit)
                 finish.await()
                 return bytes
             }
@@ -291,13 +250,13 @@ class PreviewCacheTest {
             GalleryDiskCache(directory).openCloud("account-a").writeThumbnail(photo, bytes)
             val disk = GalleryDiskCache(directory).openCloud("account-a")
             val cache = PreviewCache(persistent = { disk })
-            val pending = List(4) { index ->
+            val pending = List(8) { index ->
                 async { cache.load(library, Photo("pending-$index", null, "image/jpeg"), PreviewSize.Thumbnail) }
             }
             try {
                 withTimeout(3_000) { downloadsStarted.await() }
                 assertNotNull(withTimeout(3_000) { cache.load(library, photo, PreviewSize.Thumbnail) })
-                assertEquals(4, calls.get())
+                assertEquals(8, calls.get())
             } finally {
                 finish.complete(Unit)
                 pending.forEach { it.await() }
@@ -327,14 +286,13 @@ class PreviewCacheTest {
             val firstProcess = PreviewCache(persistent = { first })
             assertNotNull(firstProcess.load(source(), photo, PreviewSize.Thumbnail))
             firstProcess.awaitWrites()
-            first.writeSnapshot(GallerySnapshot(12, listOf(photo)))
+            first.writePhotos(listOf(photo))
             firstProcess.clear()
 
             val restarted = GalleryDiskCache(directory)
             val second = restarted.openCloud("account-a")
-            val viewport = requireNotNull(second.readSnapshot())
-            val cached = viewport.photos.single()
-            assertEquals(12L, viewport.startRank)
+            val cached = requireNotNull(second.readPhotos()).single()
+            assertTrue(cached.awaitingCloud)
             assertEquals(photo.id, cached.id)
             assertEquals(photo.metadata.capturedAt, cached.metadata.capturedAt)
             assertEquals(photo.previewRevision, cached.previewRevision)
@@ -354,7 +312,7 @@ class PreviewCacheTest {
 
             secondProcess.awaitWrites()
             val other = restarted.openCloud("account-b")
-            assertNull(other.readSnapshot())
+            assertNull(other.readPhotos())
             assertNull(other.readThumbnail(photo))
             assertNull(second.readThumbnail(updated))
             other.writeThumbnail(photo, originalBytes)

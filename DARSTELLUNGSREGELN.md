@@ -109,3 +109,13 @@ Quellcode [Gallery.kt](app/src/main/kotlin/com/gphoto/Gallery.kt), [MainActivity
 - Sichtbare Galeriekacheln erhalten bei einem Netzwerkfehler oder einem vorübergehenden HTTP-Serverfehler bis zu drei weitere Ladeversuche nach 0,5, 1 und 2 Sekunden. Beim Verlassen des sichtbaren Bereichs, Öffnen der Detailansicht oder Wechsel in den Hintergrund endet die Wiederholung.
 - Bei fehlender Berechtigung, fehlender Datei oder einer Anfragedrosselung durch den Server wird die Anfrage nicht automatisch wiederholt. Das Vorladen startet keine Wiederholungsserie.
 - Die App kann eine dekodierte Vorschau anzeigen, während sie diese im Hintergrund komprimiert und speichert. Bei ausgelasteter Warteschlange kann die Aufnahme weiterer Schreibaufträge warten. Beim Löschen oder Abmelden werden ausstehende Aufträge für die betroffenen Fotos abgebrochen.
+
+## Änderungen in 0.1.28
+
+- Die Liste aller geladenen Aufnahmen bleibt über Neustarts erhalten, nicht mehr nur die neuesten 300. Beim Start gleicht gPhoto das neueste Ende ab. Neue Aufnahmen erscheinen am unteren Rand, solange noch nicht gescrollt wurde.
+- Gespeicherte ältere Fotos sind sofort sichtbar. Öffnen und Auswählen sind möglich, sobald iCloud den Bereich um die sichtbaren Kacheln bestätigt hat. Dabei werden dort auch gelöschte, geänderte und nachträglich importierte Fotos übernommen. Änderungen in nicht besuchten Zeiträumen werden erst beim Hinscrollen sichtbar.
+- Eine iCloud-Seite umfasst 100 statt 30 Fotos. Das Raster lädt bis zu 200 Fotos vor dem Rand nach. In **Jahre** zählt auch das Ausrollen nach dem Loslassen als Scrollbewegung. Ohne gespeicherte Liste lädt die App beim ersten Start die Angaben zu den neuesten 1.000 Aufnahmen.
+- Kacheln, die zuletzt sichtbar wurden, laden zuerst. Bis zu acht Downloads laufen gleichzeitig, davon höchstens vier zum Vorladen. Fehlt die passende Größe, erscheint zunächst eine kleinere gespeicherte.
+- Der Dateicache fasst bis zu 1 GiB und 40.000 Miniaturen. Die Vorschauen der neuesten 300 Fotos bleiben erhalten.
+- Eine abgelaufene Sitzung sperrt die gespeicherten Daten. Sie werden nach einer Anmeldung mit demselben Konto weiterverwendet. Abmelden löscht sie weiterhin.
+- Der Kalendersprung nutzt die bekannte Liste, wenn sie den Zeitraum enthält.

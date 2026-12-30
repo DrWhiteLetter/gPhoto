@@ -109,20 +109,41 @@ class Photo internal constructor(
     val filename: String?,
     val mimeType: String,
     val isVideo: Boolean,
-    val metadata: PhotoMetadata,
-    internal val sources: MediaSources?,
+    metadata: PhotoMetadata,
+    sources: MediaSources?,
     val previewRevision: String?,
+    awaitingCloud: Boolean = false,
 ) {
+    @Volatile var metadata: PhotoMetadata = metadata
+        private set
+    @Volatile internal var sources: MediaSources? = sources
+        private set
+
+    /** Restored from the saved list. It has no media links until the current listing confirms it. */
+    @Volatile var awaitingCloud: Boolean = awaitingCloud
+        private set
+
+    /** Adopt the links of the same revision in place, so the displayed list does not have to be rebuilt. */
+    internal fun confirmFrom(live: Photo) {
+        if (live === this) return
+        metadata = live.metadata
+        sources = live.sources
+        awaitingCloud = false
+    }
+
     constructor(
         id: String, filename: String?, mimeType: String, isVideo: Boolean = false, metadata: PhotoMetadata = PhotoMetadata(),
-        previewRevision: String? = null,
-    ) : this(id, filename, mimeType, isVideo, metadata, null, previewRevision)
+        previewRevision: String? = null, awaitingCloud: Boolean = false,
+    ) : this(id, filename, mimeType, isVideo, metadata, null, previewRevision, awaitingCloud)
 }
+
 data class PhotoPage(val photos: List<Photo>, val nextCursor: Long?)
 
 data class LibraryPage(
     val photos: List<Photo> = emptyList(),
     val nextCursor: Long? = 0,
+    /** False while [nextCursor] is only estimated from the length of a saved list. */
+    val edgeConfirmed: Boolean = true,
 ) {
     fun append(page: PhotoPage) = LibraryPage(
         (photos + page.photos).distinctBy(Photo::id),
@@ -131,7 +152,7 @@ data class LibraryPage(
 
     fun remove(photoId: String): LibraryPage {
         if (photos.none { it.id == photoId }) return this
-        return LibraryPage(photos.filterNot { it.id == photoId }, nextCursor?.minus(1)?.coerceAtLeast(0))
+        return copy(photos = photos.filterNot { it.id == photoId }, nextCursor = nextCursor?.minus(1)?.coerceAtLeast(0))
     }
 }
 

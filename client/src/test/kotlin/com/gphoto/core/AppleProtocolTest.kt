@@ -156,11 +156,11 @@ class AppleProtocolTest {
             val library = server.restoredLibrary()
             val bucket = Instant.parse("2025-01-01T00:00:00Z")
             val target = bucket.plus(9, ChronoUnit.HOURS)
-            val rank = 54L
-            val count = 90L
+            val rank = 270L
+            val count = 700L
             val fields = dateDistribution(86_400_000, listOf(bucket to count))
             val pageRanks = ConcurrentLinkedQueue<Long>()
-            fun dateAt(rank: Long) = bucket.plus(rank * 10, ChronoUnit.MINUTES).toEpochMilli()
+            fun dateAt(rank: Long) = bucket.plus(rank * 2, ChronoUnit.MINUTES).toEpochMilli()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     if (request.path.orEmpty().startsWith("/setup/requestWebAccessState")) {

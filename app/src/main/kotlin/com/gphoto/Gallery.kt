@@ -70,6 +70,7 @@ import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -146,6 +147,16 @@ internal fun List<Photo>.inGalleryOrder(): List<Photo> {
     val dated = displayOrder.filter { it.metadata.capturedAt != null }
         .sortedBy { it.metadata.capturedAt }.iterator()
     return displayOrder.map { photo -> if (photo.metadata.capturedAt == null) photo else dated.next() }
+}
+
+/** The viewer pages through photos with current links. Stop at the first saved one instead of skipping it. */
+internal fun List<Photo>.confirmedAround(photoId: String): List<Photo> {
+    if (none { it.awaitingCloud }) return this
+    val index = indexOfFirst { it.id == photoId }
+    if (index < 0) return emptyList()
+    val start = subList(0, index).indexOfLast { it.awaitingCloud } + 1
+    val end = subList(index, size).indexOfFirst { it.awaitingCloud }.let { if (it < 0) size else index + it }
+    return subList(start, end)
 }
 
 /** Scoped to one filtered, ordered snapshot and its date formatting settings. */
@@ -289,12 +300,12 @@ private fun Modifier.galleryPinch(
 }
 
 // Several pages can fit in a single year viewport. A new cursor alone must not
-// trigger another fetch once the grid is scrollable.
+// trigger another fetch once the grid is scrollable. Dragging and flinging both count as movement.
 private class YearPaging : NestedScrollConnection {
     var allowOlder by mutableStateOf(true)
 
     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-        if (available.y > 0f && source == NestedScrollSource.UserInput) allowOlder = true
+        if (available.y > 0f) allowOlder = true
         return Offset.Zero
     }
 }
@@ -381,12 +392,28 @@ internal fun Gallery(
     LaunchedEffect(model, state.page, fill) {
         if (fill) model.extendStartup(state.page)
     }
+    LaunchedEffect(gridState, model, lifecycle.isAtLeast(Lifecycle.State.RESUMED)) {
+        if (!lifecycle.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
+        snapshotFlow {
+            val current = latestState
+            if (!current.canConfirm) return@snapshotFlow emptyList()
+            val visible = gridState.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+                (latestEntries.getOrNull(item.index - current.gridLeadingItems) as? GalleryEntry.Media)
+                    ?.takeIf { it.key == item.key }?.photo
+            }
+            val middle = visible.size / 2
+            (visible.drop(middle) + visible.take(middle).asReversed())
+                .filter { it.awaitingCloud && it.id !in current.unresolved }
+        }.conflate().collect { if (it.isNotEmpty()) model.confirmVisible(it) }
+    }
     LaunchedEffect(gridState, model, paging) {
         snapshotFlow {
             val current = latestState
             val layout = gridState.layoutInfo
             val visible = layout.visibleItemsInfo
             val prefetchDistance = (visible.size / 3).coerceIn(3, model.library.pageSize)
+            // Stay ahead of a fling. The next pages are only photo records, not images.
+            val olderDistance = (visible.size * 2).coerceIn(prefetchDistance, model.library.pageSize * 2)
             if (visible.isEmpty() || current.fillingStartup || !current.canAutoLoad || current.busy != null || current.feedback != null ||
                 current.selected != null || current.marked.isNotEmpty() || current.dateTarget != null ||
                 current.newestPending || layout.totalItemsCount != latestEntries.size + current.gridLeadingItems + 1
@@ -399,7 +426,7 @@ internal fun Gallery(
                 current.visiblePage.nextCursor?.takeIf { nearEnd }?.let { false to it }
             } else {
                 val older = current.page.nextCursor?.takeIf {
-                    first <= current.gridLeadingItems + prefetchDistance &&
+                    first <= current.gridLeadingItems + olderDistance &&
                         (!years || paging.allowOlder || (!gridState.canScrollForward && !gridState.canScrollBackward))
                 }
                 val newer = current.pageStart.takeIf { current.hasNewerPhotos && nearEnd }
@@ -454,7 +481,7 @@ internal fun Gallery(
                         latestEntries, visible.first().index - current.gridLeadingItems,
                         visible.last().index - current.gridLeadingItems, columns,
                         gridState.lastScrolledBackward, tileWidth, originalAspect,
-                    ).filterNot { it.photo in current.startupTail }
+                    )
                 }
             }.collectLatest { requests ->
                 if (requests.isNotEmpty()) model.previews.preheat(source, requests)
@@ -704,7 +731,7 @@ private fun GalleryTile(
             .clip(RoundedCornerShape(radius))
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .combinedClickable(
-                enabled = state.canBrowse && state.selected == null && photo !in state.startupTail,
+                enabled = state.canBrowse && state.selected == null && !photo.awaitingCloud,
                 onClickLabel = stringResource(if (selectionActive) R.string.selection_toggle else R.string.detail),
                 onLongClickLabel = stringResource(R.string.selection_toggle),
                 onLongClick = { model.toggleMarked(photo) },
@@ -716,7 +743,7 @@ private fun GalleryTile(
         Preview(
             model.previews, model.library, photo, PreviewSize.Thumbnail,
             thumbnail = thumbnail, originalAspect = originalAspect, allowLoad = loadPreview,
-            animateAppearance = false, retryVisible = true, localOnly = photo in state.startupTail,
+            animateAppearance = false, retryVisible = true, localOnly = photo.awaitingCloud,
         )
         if (photo.isVideo) {
             if (zoom.isOverview) {

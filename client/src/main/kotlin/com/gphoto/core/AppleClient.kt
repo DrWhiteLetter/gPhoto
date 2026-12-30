@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -53,7 +54,8 @@ class AppleClient internal constructor(
     private val cookies = SessionCookies()
     private val api = transport.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).cookieJar(cookies).build()
     private val contentClient = api.newBuilder().cookieJar(CookieJar.NO_COOKIES)
-        .callTimeout(0, TimeUnit.MILLISECONDS).build()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .dispatcher(Dispatcher().apply { maxRequestsPerHost = 12 }).build()
     private val uploadClient = contentClient.newBuilder().callTimeout(5, TimeUnit.MINUTES).build()
     private val authHeaders = mutableMapOf<String, String>()
     private var frame = ""

@@ -15,7 +15,8 @@ import okhttp3.ResponseBody
 
 class ApplePhotoLibrary(private val client: AppleClient) :
     PhotoLibrary, PhotoAccess, PhotoTrash, VideoLibrary, PhotoUpload, SizedPhotoThumbnails {
-    override val pageSize = 30
+    // Every photo is returned as an asset and a master record. The service accepts 200 records per query.
+    override val pageSize = 100
     val cacheAccountId get() = client.photoAccountId
 
     private data class CachedDateIndex(

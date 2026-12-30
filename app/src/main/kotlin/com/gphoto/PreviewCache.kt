@@ -70,7 +70,7 @@ internal data class ThumbnailRequest(val photo: Photo, val size: ThumbnailSize)
 internal class PreviewCache(
     private val cacheDir: File? = null,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
-    maxBytes: Int = previewBudget() * 2 / 3,
+    maxBytes: Int = bitmapBudget(),
     encodedMaxBytes: Int = previewBudget() * 2 / 3,
     private val diskMaxBytes: Long = 128L * 1024 * 1024,
     private val persistent: (PhotoLibrary) -> GalleryDiskCache.Account? = { null },
@@ -98,6 +98,7 @@ internal class PreviewCache(
 
     private class Flight {
         lateinit var task: Deferred<Result<Bitmap?>>
+        @Volatile var lookahead = false
         var readers = 0
     }
 
@@ -113,8 +114,9 @@ internal class PreviewCache(
     private val writer = Dispatchers.IO.limitedParallelism(1)
     private val writeSlots = Semaphore(12)
     private val writes = mutableMapOf<Job, Key>()
-    private val pendingDecodes = Semaphore(8)
-    private val downloadSlots = Semaphore(4)
+    // Tiles that just became visible go first. Older requests have often left the screen by now.
+    private val pendingDecodes = LatestFirstGate(12)
+    private val downloadSlots = LatestFirstGate(DOWNLOAD_SLOTS)
     private val decodeSlots = Semaphore(4)
     private val posterSlot = Semaphore(1)
     private val preheatSlot = Semaphore(1)
@@ -194,9 +196,8 @@ internal class PreviewCache(
                     for (index in worker until requests.size step PREHEAT_WORKERS) {
                         val (photo, size) = requests[index]
                         if (photo.isVideo || cached(library, photo, PreviewSize.Thumbnail, size) != null) continue
-                        while (downloadSlots.availablePermits < 3) delay(25)
                         try {
-                            load(library, photo, PreviewSize.Thumbnail, size)
+                            load(library, photo, PreviewSize.Thumbnail, size, lookahead = true)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
@@ -225,8 +226,41 @@ internal class PreviewCache(
         thumbnails.bitmaps.put(key.copy(thumbnail = size), bitmap)
     }
 
+    /** Decode the best stored size. With [onlySmaller], leave a sufficient local size to the regular load. */
+    suspend fun localThumbnail(
+        library: PhotoLibrary, photo: Photo, wanted: ThumbnailSize, onlySmaller: Boolean,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val account = persistent(library) ?: return@withContext null
+        val base = key(library, photo, PreviewSize.Thumbnail)
+        fun stored(size: ThumbnailSize?) =
+            thumbnails.encoded.get(base.copy(thumbnail = size)) != null || account.hasThumbnail(photo, size)
+        val sufficient = ThumbnailSize.entries.filter { it >= wanted } + null
+        val smaller = ThumbnailSize.entries.filter { it < wanted }.asReversed()
+        if (onlySmaller && sufficient.any(::stored)) return@withContext null
+        for (variant in if (onlySmaller) smaller else sufficient + smaller) {
+            val source = base.copy(thumbnail = variant)
+            val bytes = thumbnails.encoded.get(source) ?: account.readThumbnail(photo, variant) ?: continue
+            val size = if (variant == null || variant > wanted) wanted else variant
+            val bitmap = decodePreview(bytes, size.pixels, exact = true) ?: continue
+            currentCoroutineContext().ensureActive()
+            thumbnails.encoded.put(source, bytes)
+            thumbnails.bitmaps.put(base.copy(thumbnail = size), bitmap)
+            return@withContext bitmap
+        }
+        null
+    }
+
+    /** Stored previews decode quickly, so give the memory back while the app is in the background. */
+    fun trimMemory() {
+        listOf(thumbnails, details).forEach {
+            it.bitmaps.evictAll()
+            it.encoded.evictAll()
+        }
+    }
+
     suspend fun load(
         library: PhotoLibrary, photo: Photo, size: PreviewSize, thumbnail: ThumbnailSize = ThumbnailSize.Standard,
+        lookahead: Boolean = false,
     ): Bitmap? {
         val key = key(library, photo, size, thumbnail)
         val account = if (size == PreviewSize.Thumbnail && photo.previewRevision != null) persistent(library) else null
@@ -234,7 +268,7 @@ internal class PreviewCache(
         val flight = synchronized(lock) {
             cached(key)?.let { return it }
             flights.getOrPut(key) {
-                val entry = Flight()
+                val entry = Flight().also { it.lookahead = lookahead }
                 entry.task = scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     try {
                         Result.success(fetch(key, photo, pool, entry, account))
@@ -245,7 +279,10 @@ internal class PreviewCache(
                     }
                 }
                 entry
-            }.also { it.readers++ }
+            }.also {
+                it.readers++
+                if (!lookahead) it.lookahead = false
+            }
         }
         return try {
             flight.task.await().getOrThrow()
@@ -375,6 +412,8 @@ internal class PreviewCache(
                 if (diskEntries[diskKey] === diskEntry) forgetDiskEntry(diskKey) else null
             }?.delete()
         }
+        // Lookahead leaves room for visible tiles until one of them asks for the same photo.
+        while (localBitmap == null && flight.lookahead && downloadSlots.available <= DOWNLOAD_SLOTS - PREHEAT_WORKERS) delay(25)
         val fetched = if (localBitmap == null) pendingDecodes.withPermit {
             val preview = downloadSlots.withPermit {
                 try {
@@ -549,10 +588,15 @@ internal class PreviewCache(
     companion object {
         const val THUMBNAIL_PREFIX = "gphoto-thumb-"
         private const val MAX_THUMBNAIL_BYTES = 256 * 1024
-        private const val PREHEAT_WORKERS = 2
+        private const val PREHEAT_WORKERS = 4
+        private const val DOWNLOAD_SLOTS = 8
         private const val MAX_DISK_ENTRIES = 2_500
     }
 }
+
+// Bitmap pixels live outside the Java heap since Android 8. The heap limit still reflects the device class.
+private fun bitmapBudget(): Int =
+    (Runtime.getRuntime().maxMemory() / 2).coerceIn(6L * 1024 * 1024, 128L * 1024 * 1024).toInt()
 
 private fun previewBudget(): Int =
     (Runtime.getRuntime().maxMemory() / 8).coerceIn(3L * 1024 * 1024, 32L * 1024 * 1024).toInt()
